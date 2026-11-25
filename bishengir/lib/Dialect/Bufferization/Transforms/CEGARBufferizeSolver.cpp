@@ -5,6 +5,8 @@
 #include "bishengir/Dialect/Utils/Util.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h"
+#include "mlir/Dialect/Bufferization/Transforms/OneShotAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -181,8 +183,7 @@ static void addEdge(SmallVectorImpl<Edge> &edges, Value from, Value to,
     edges.push_back({from, to, operand, {}, {}, weight(from, owner), true, false});
 }
 
-static bool tracesMemrefWrite(mlir::bufferization::ToTensorOp toTensor,
-                              bool &invalid) {
+static bool tracesMemrefWrite(mlir::bufferization::ToTensorOp toTensor) {
   SmallVector<Value> worklist{toTensor.getMemref()};
   DenseSet<Value> seen;
   bool written = false;
@@ -220,11 +221,8 @@ static bool tracesMemrefWrite(mlir::bufferization::ToTensorOp toTensor,
       Operation *op = use.getOwner();
       if (op == toTensor)
         continue;
-      if (isa<mlir::bufferization::ToTensorOp>(op)) {
-        op->emitOpError("multiple to_tensor operations alias the same memref; restrict requires exclusive ownership");
-        invalid = true;
-        continue;
-      }
+      if (isa<mlir::bufferization::ToTensorOp>(op))
+        return true;
       if (auto view = dyn_cast<ViewLikeOpInterface>(op)) {
         if (view.getViewSource() == current)
           for (Value result : op->getResults())
@@ -272,14 +270,8 @@ static LogicalResult bridgeToTensor(ModuleOp module, CEGARSolverStats &stats) {
   IRRewriter rewriter(module.getContext());
   SmallVector<mlir::bufferization::ToTensorOp> toTensors;
   module.walk([&](mlir::bufferization::ToTensorOp op) { toTensors.push_back(op); });
-  bool invalid = false;
-  DenseSet<Value> originalMemrefs;
   for (auto op : toTensors) {
     Value ref = op.getMemref();
-    if (!originalMemrefs.insert(ref).second) {
-      op.emitOpError("duplicate to_tensor on the same memref violates restrict");
-      invalid = true;
-    }
     if (auto type = dyn_cast<MemRefType>(ref.getType())) {
       if (type.getMemorySpace()) {
         rewriter.setInsertionPoint(op);
@@ -290,7 +282,7 @@ static LogicalResult bridgeToTensor(ModuleOp module, CEGARSolverStats &stats) {
         op.getMemrefMutable().assign(cast);
       }
     }
-    if (!op.getWritable() || !tracesMemrefWrite(op, invalid))
+    if (!op.getWritable() || !tracesMemrefWrite(op))
       continue;
     ++stats.toTensorWritesExposed;
     op->setAttr("cegar.written_tensor_definition", rewriter.getUnitAttr());
@@ -310,7 +302,7 @@ static LogicalResult bridgeToTensor(ModuleOp module, CEGARSolverStats &stats) {
       ++stats.copiesInserted;
     }
   }
-  return invalid ? failure() : success();
+  return success();
 }
 
 static bool localDestination(Value value) {
@@ -412,6 +404,12 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
         if (auto result = dps.getTiedOpResult(init)) {
           if (auto insert = dyn_cast<tensor::InsertSliceOp>(op);
               insert && isNoOpInsertSlice(insert, summaries, copyFree))
+            addEdge(edges, init->get(), result, nullptr, op);
+          else if (isa<hivm::CustomOp>(op) &&
+                   llvm::any_of(dps.getDpsInputOperands(),
+                                [&](OpOperand *input) {
+                                  return input->get() == init->get();
+                                }))
             addEdge(edges, init->get(), result, nullptr, op);
           else
             addEdge(edges, init->get(), result, init, op);
@@ -711,6 +709,13 @@ static bool addCut(SmallVectorImpl<Cut> &cuts, Cut cut) {
   return true;
 }
 
+static bool cuttable(const Edge &edge) {
+  if (!edge.operand && !edge.shortCircuit)
+    return false;
+  return edge.shortCircuit || !edge.from.getDefiningOp<tensor::EmptyOp>() ||
+         !edge.from.hasOneUse();
+}
+
 static SmallVector<unsigned> solveCuts(ArrayRef<Edge> edges, ArrayRef<Cut> cuts,
                                       unsigned exactLimit) {
   SmallVector<unsigned> selected;
@@ -722,7 +727,7 @@ static SmallVector<unsigned> solveCuts(ArrayRef<Edge> edges, ArrayRef<Cut> cuts,
       unsigned best = edges.size();
       double score = -1;
       for (unsigned e = 0; e < edges.size(); ++e) {
-        if (!edges[e].operand && !edges[e].shortCircuit)
+        if (!cuttable(edges[e]))
           continue;
         unsigned count = 0;
         for (unsigned i = 0; i < cuts.size(); ++i)
@@ -776,7 +781,7 @@ static SmallVector<unsigned> solveCuts(ArrayRef<Edge> edges, ArrayRef<Cut> cuts,
       return a < b;
     });
     for (unsigned e : ordered) {
-      if (!edges[e].operand && !edges[e].shortCircuit)
+      if (!cuttable(edges[e]))
         continue;
       if (edges[e].weight >= bestCost - cost)
         continue;
@@ -861,11 +866,31 @@ static void materializeCut(Edge &edge, IRRewriter &rewriter,
       return;
     }
   }
+  bool needCopy = true;
+  if (source.getDefiningOp<tensor::EmptyOp>()) {
+    needCopy = false;
+  } else if (auto alloc =
+                 source.getDefiningOp<mlir::bufferization::AllocTensorOp>();
+             alloc && !alloc.getCopy()) {
+    needCopy = false;
+  } else if (auto dps =
+                 dyn_cast<DestinationStyleOpInterface>(operand->getOwner());
+             dps && dps.isDpsInit(operand) &&
+             !isa<tensor::InsertSliceOp, tensor::InsertOp,
+                  vector::TransferWriteOp>(operand->getOwner())) {
+    if (auto bufIface = dyn_cast<mlir::bufferization::BufferizableOpInterface>(
+            operand->getOwner())) {
+      mlir::bufferization::OneShotBufferizationOptions defaultOpts;
+      mlir::bufferization::AnalysisState defaultState(defaultOpts);
+      if (!bufIface.bufferizesToMemoryRead(*operand, defaultState))
+        needCopy = false;
+    }
+  }
   rewriter.setInsertionPoint(operand->getOwner());
   Value copy = utils::createAllocTensorOp(rewriter, operand->getOwner()->getLoc(),
-                                           source, /*copy=*/true);
+                                           source, /*copy=*/needCopy);
   operand->set(copy);
-  ++stats.copiesInserted;
+  stats.copiesInserted += needCopy;
 }
 
 static LogicalResult solveFunction(func::FuncOp func,
@@ -937,6 +962,8 @@ static LogicalResult solveFunction(func::FuncOp func,
         // distinct actual operands of the same call and would add a false cut.
         if (read == edge.operand ||
             (read->getOwner() == writer && isa<func::CallOp>(writer)) ||
+            (read->getOwner() == writer && isa<hivm::CustomOp>(writer) &&
+             read->get() == edge.operand->get()) ||
             oracle.areMutuallyExclusive(read->getOwner(), writer) ||
             isForwardSSAProducer(edge.to, read, writer, dominance, edges))
           continue;
@@ -1107,11 +1134,45 @@ static void eraseDeadTensorWrites(ModuleOp module) {
   }
 }
 
+static void cloneMultiUseEmptyTensors(ModuleOp module) {
+  OpBuilder builder(module.getContext());
+  SmallVector<tensor::EmptyOp> empties;
+  module.walk([&](tensor::EmptyOp empty) { empties.push_back(empty); });
+  for (tensor::EmptyOp empty : empties) {
+    Value result = empty.getResult();
+    if (result.use_empty() || result.hasOneUse())
+      continue;
+    // Clone independent DPS init destinations (e.g. CSE-merged tensor.empty
+    // feeding unrelated vector ops), while keeping extract_slice/insert_slice
+    // view pairs bound to the same backing tensor.empty.
+    SmallVector<OpOperand *> dpsInitUses;
+    unsigned totalUses = 0;
+    for (OpOperand &use : result.getUses()) {
+      ++totalUses;
+      Operation *owner = use.getOwner();
+      auto dps = dyn_cast<DestinationStyleOpInterface>(owner);
+      if (dps && dps.isDpsInit(&use) &&
+          !isa<tensor::InsertSliceOp, tensor::InsertOp,
+               vector::TransferWriteOp>(owner))
+        dpsInitUses.push_back(&use);
+    }
+    if (dpsInitUses.empty())
+      continue;
+    unsigned startIdx = (dpsInitUses.size() == totalUses) ? 1 : 0;
+    builder.setInsertionPoint(empty);
+    for (unsigned i = startIdx; i < dpsInitUses.size(); ++i) {
+      Operation *clone = builder.clone(*empty.getOperation());
+      dpsInitUses[i]->set(clone->getResult(0));
+    }
+  }
+}
+
 static void normalizeMixedTensorDpsInputs(ModuleOp module) {
   OpBuilder builder(module.getContext());
   module.walk([&](Operation *op) {
     auto dps = dyn_cast<DestinationStyleOpInterface>(op);
-    if (!dps || isa<hivm::LoadOp, hivm::StoreOp, hivm::CopyOp>(op) ||
+    if (!dps ||
+        !op->getName().getStringRef().starts_with("hivm.hir.v") ||
         op->getNumResults() == 0 ||
         !llvm::all_of(dps.getDpsInits(), [](Value init) {
           return isa<TensorType>(init.getType());
@@ -1145,6 +1206,7 @@ LogicalResult CEGARBufferizeSolver::run(ModuleOp module,
                                          CEGARSolverStats *outStats) {
   CEGARSolverStats stats;
   eraseDeadTensorWrites(module);
+  cloneMultiUseEmptyTensors(module);
   if (failed(bridgeToTensor(module, stats)))
     return failure();
   normalizeMixedTensorDpsInputs(module);

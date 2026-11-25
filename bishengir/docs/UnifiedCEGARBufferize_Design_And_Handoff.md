@@ -2,7 +2,12 @@
 
 > **文档定位**：本文档面向后续接手开发、评审或做昇腾 950 Triton 算子仓验证的工程师与 AI Agent，完整沉淀 **AscendNPU-IR 统一精确 Bufferization 方案（`-unified-cegar-bufferize`）** 的背景问题、核心优化理论、代码级工程实现、构建与复现方式、实测对比数据，以及下一阶段可直接执行的工程任务书。
 >
-> **状态快照（2026-11-26，P0-1 & P0-2 全部完成，开源仓软件侧 100% 闭环）**：单 Pass `-unified-cegar-bufferize`、完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 及 **混合 `memref`/`tensor` DPS 算子规范化（P0-2）** 均已完成落地并通过全部回归；`normailze-toTensorOp.mlir` 达 **12/12 PASS（`-38% alloc`, `0 copy`）**，`unified-cegar-bufferize.mlir` 达 **17/17 组 PASS**，全部 **7/7 Bufferization + 10/10 HIVM 管线 `FileCheck` 回归 + 6/6 真实全管线开启 CEGAR 端到端测试 100% PASS**。下一阶段直接进入 **P1-1（外部指定 Triton 算子仓与昇腾 950 实机精度/性能评测）**。
+> **状态快照（2026-11-26，P0-1 / P0-2 + ARM64 真实 CPU 差分执行 + 2,659 模块全仓压测全部通过）**：单 Pass `-unified-cegar-bufferize`、完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 与 **2,659 模块全仓硬化** 均已完成落地并通过验证：
+> - **真实 ARM64 CPU 差分执行验证**：**20/20** 对抗性算子（默认 248 KiB + 紧 512 B UB 共 40 个原生可执行二进制）逐元素与数学真值 / `copy-before-write` 金标准 **0 静默精度错**；
+> - **2,659 个开源仓真实 tensor 模块全量压测**：CEGAR 通过 **2,532** 个（比 Master 多通过 **41** 个）、**Master 通过而 CEGAR 失败 = 0**、**CEGAR 独有崩溃 = 0**、2,491 公共通过模块总 `memref.copy` 降低 **-11.9%**（`916→807`）且编译耗时更快（`61.35s→60.63s`）；
+> - **全部回归**：**7/7** Bufferization（17/17 组）+ **10/10** HIVM 管线（49 RUNs）+ **6/6** 真实全管线开启 CEGAR 端到端 100% PASS。
+>
+> 下一阶段直接进入 **P1-1（在昇腾 950 实机 + 外部指定 Triton 算子仓开展精度/UB/Cycle 验收）**。
 
 ---
 
@@ -12,9 +17,9 @@
 |---|---|
 | 本地代码仓库 | `/Users/guoning.huang/code/AscendNPU-IR` |
 | 工作分支 | `feat/unified-cegar-bufferize`（基于上游 `master` `0803b0e`） |
-| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4：`38bc1f4`（P0-1：接入全部 HIVM 管线 `--enable-unified-cegar-bufferize` + 端到端测试）<br>Commit 5：`7f271b2`（文档补充原始问题 IR 案例、三大盲区与理论总映射图）<br>Commit 6（HEAD）：P0-2 死纯张量 DPS 清理 + 活跃混合 `memref`/`tensor` DPS 规范化（`normailze-toTensorOp.mlir` 12/12 PASS） |
+| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4：`38bc1f4`（P0-1：接入全部 HIVM 管线 `--enable-unified-cegar-bufferize` + 端到端测试）<br>Commit 5：`7f271b2`（文档补充原始问题 IR 案例、三大盲区与理论总映射图）<br>Commit 6：`24da7d6`（P0-2：死纯张量 DPS 清理 + 活跃混合 `memref`/`tensor` DPS 规范化）<br>Commit 7（HEAD）：基于 2,659 模块全仓压测 + 20 组 ARM64 差分执行的 5 项硬化修复（0 回归、0 独有崩溃、总拷贝 `-11.9%`） |
 | LLVM/MLIR 基线 | `third-party/llvm-project` 锁定版本 `llvmorg-19.1.7` + Ascend 补丁 SHA `89964933a2bf8bdb93831de22cbf5b6fc99c54f7`（**零改动 LLVM bufferization 源码**） |
-| 已编译可执行文件 | `/Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck` |
+| 已编译可执行文件 | `/Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/mlir-translate` |
 | 核心 CLI 入口 | 单 Pass：`-unified-cegar-bufferize`（支持 `=print-stats=true`、`=ub-budget-bytes=512`）<br>管线开关：`--enable-unified-cegar-bufferize`（`bishengir-compile`）或 `enable-unified-cegar-bufferize=true`（`--hivm-bufferization-pipeline` / `--lower-hivm-pipeline` / `--hivm-v2-pipeline` / `--optimize-hivm-pipeline`） |
 | 一键增量编译命令 | `ninja -C /Users/guoning.huang/code/AscendNPU-IR/build -j 14 bishengir-opt FileCheck` |
 | 辅助工作区脚本 | `/Users/guoning.huang/Documents/deepseek-harness/default-workspace/sync_build_and_test.py`（注：代码已直接提交到 Git 仓库，后续接手者可直接改 `/Users/guoning.huang/code/AscendNPU-IR`） |
@@ -473,6 +478,18 @@
 | `BufferizeSelect.mlir` | `1/1`, `1a / 2c` (12.1ms) | `1/1`, **`0a / 1c`** (11.9ms) | **-100% alloc，-50% copy** |
 | `unified-cegar-bufferize.mlir` (17 组综合) | `14/16` (2 失败), `22a / 21c` | **`17/17`** (DEFAULT & TIGHT 均通过) | **100% 通过，含死/活混合 DPS 用例** |
 
+### 5.4 Step 1（真实 ARM64 CPU 差分执行验证）& Step 2（2,659 模块全仓批量压测）
+
+1. **Step 1：20 组对抗性内核原生 ARM64 机器码真实执行对拍**（脚本：`/Users/guoning.huang/Documents/deepseek-harness/default-workspace/run_cpu_diff_verify.py`）
+   - 流程：`bishengir-opt`（CEGAR 默认 248 KiB & 紧 512 B UB）→ 降级 LLVM Dialect → `mlir-translate --mlir-to-llvmir` → `clang -O1` 编译为原生 ARM64 可执行文件 → 与纯数学真值及 MLIR `one-shot-bufferize="copy-before-write"` 逐元素比对；
+   - 覆盖：行序切片循环、**转置真冲突（8×8 & 跨 VF）**、前/后向 stencil（`i+1` / `i-1` / 前缀和）、跨 VF 3D 嵌套循环、`#475` 动态步长 + 选择性克隆与 Triton `conv1d_3d`、`scf.if` 新旧值同时存活、`arith.select` 双臂读写、短接 + UB 割、多 `return` 函数、循环前分叉覆写、`to_tensor`+`memref.store`、2D 重叠滑动窗口；
+   - **实测结果**：**20/20 × 2 模式 = 40 个原生 ARM64 二进制 100% 数值一致（最大浮点误差 ≤ `7.7e-6`，0 静默精度错）**。
+2. **Step 2：开源仓全量 2,659 个含 `tensor<...>` 模块批量压测**（脚本：`/Users/guoning.huang/Documents/deepseek-harness/default-workspace/run_corpus_stress_test.py`）
+   - **公共通过模块（2,491 个）**：Master `memref.copy = 916`（61.35s）vs CEGAR **`memref.copy = 807`（`-109`, `-11.9%`, 60.63s 更快）**；
+   - **CEGAR 通过 / Master 失败**：**41 个**真实模块；
+   - **Master 通过 / CEGAR 失败**：**0 / 2,659（零回归）**；
+   - **CEGAR 独有崩溃**：**0 / 2,659**（唯一崩溃 `tile-and-bind-sub-block.mlir#55` 为上游 HIVM `bufferizeDestinationStyleOpInterface` 固有缺陷，Master 与 CEGAR 均崩溃）。
+
 ---
 
 ## 6. 踩坑备忘与下一阶段 AI 接手任务书（Backlog）
@@ -486,6 +503,10 @@
 5. **同 Op `func.call` 通用 RaW 循环与 `checkCalleeArgsRaWConflict` 双重判定**：通用 RaW 循环跳过同一 `func.call` 上的 `(read, write)` 对，统一路由给 `checkCalleeArgsRaWConflict`；直接 `tensor.empty()` 操作数不作为需要保值的 RaW 读，但仍作为 `checkCalleeArgsRaWConflict` 的实参参与跨函数冲突检查。
 6. **`scope.scope` / `scope.return` 预取边**：必须保持 `scope.scope` 的转发边与 region-local 拷贝物化，确保 Block 12 的拷贝落在 `scope.return` 之前。
 7. **`annotation` 元数据 op 与 `scf.if`/`scope.scope` 前向 SSA 消费（P0-1 全管线压测修复）**：`annotation.mark` 不产生内存读，必须在 `reads` 收集时跳过；`isForwardSSAProducer` 在 `!common` 分支下需支持 `scf::ForOp` / `scf::IfOp` / `scope::ScopeOp` 产生的支配结果，否则在 Ascend 910 MIX 算子（`auto-mark-matmul-collapse.mlir`）中会误切 `hivm.hir.store` 写往 `alloc_workspace` 的 GM 目的缓冲，导致下游报 `hivm.hir.store only support store ub to gm`。
+8. **全仓压测硬化 3 条铁律（Step 2 2,659 模块压测修复）**：
+   - `normalizeMixedTensorDpsInputs` 必须严格限定在 `hivm.hir.v*` 向量算子上，切勿包装 `hivm.hir.indirect_load` / `gather_load` / `custom` 等自带专有 memref 接口的算子；
+   - `cloneMultiUseEmptyTensors` 仅克隆独立的非切片 DPS init 目标（防 CSE 合并 `tensor.empty` 产生假别名），切勿拆分 `extract_slice` + `insert_slice` 共享的同一个 `tensor.empty`；
+   - **昇腾 `PlanMemory` 静态槽位安全铁律**：单用的 `tensor.empty()` 边绝不可作为 CEGAR 的切割边（将其替换为无拷贝 `alloc_tensor` 在静态槽位分配器上无法打破循环自覆写环），必须由 `solveCuts` 将割强制落到 `scf.yield` 等真实拷贝边上；同时 `hivm.hir.custom` 显式同 SSA 值的 `inplace_outs` 边标记为不可割。
 
 ---
 
