@@ -217,23 +217,29 @@
   - 若多面体 `isEmpty()` 为真，严格证明**无整数解（无任何动态冲突可能）** → `NoConflict`；否则返回 `Conflict`；若存在非线性表达、超维或未知循环类型（如 `scf.while`），一律保守返回 `UnknownFallback`（调用方视为 `Conflict`）。
 
 #### 模型 B：单调 CEGAR 最小拷贝 + UB 预算容量割求解器（`CEGARBufferizeSolver`）
-1. **有向转发/别名图建模**：
-   - 将 tensor 数据流建模为有向边 `Edge{from, to, kind, operand, weight, hard, cut}`。
-   - **硬复用契约边（`hard = true`，权重 ∞）**：受 `enforcePlanMemoryReuse` 控制，强制约束 `scf.for` 的 `iter_arg/yield/result` 及 `scf.if` 的分支结果槽位契约，满足昇腾 `PlanMemory` 内存规划前提。
+1. **预处理与混合语义规范化**：
+   - `eraseDeadTensorWrites`：不动点擦除无副作用的死纯张量写入算子（`vector.transfer_write`、纯 tensor 输出 DPS 算子、随之变死的 `tensor.empty`）；
+   - `bridgeToTensor`：跨 `scf.for`/`scf.if`/`arith.select` 追踪 `to_tensor` 底层的 `memref` 写与跨 memspace 隔离；对多处别名同一 memref 的 `to_tensor` 保守按写暴露处理，不阻断合法 HIVM IR；
+   - `normalizeMixedTensorDpsInputs`：仅对 `hivm.hir.v*` 向量算子的只读 `MemRefType` 输入去重包装只读 `bufferization.to_tensor restrict`（`writable=false`），在不干扰 `indirect_load`/`gather_load`/`custom` 专有接口的前提下统一满足纯 tensor 校验。
+2. **有向转发/别名图建模**：
+   - 将 tensor 数据流建模为有向边 `Edge{from, to, kind, operand, weight, hard, cut}`（完整覆盖 `scf.for`、`scf.if`、`scf.while`+`scf.condition`、`scope.scope`、`func.call` 摘要与 DPS `outs`）。
+   - **硬复用与不可割边**：① 受 `enforcePlanMemoryReuse` 控制的循环/分支复用契约边；② `hivm.hir.custom` 显式同 SSA 值的 `inplace_outs` 边；③ **单用 `tensor.empty()` 边**（`cuttable()` 禁止切割单用 `tensor.empty()`，确保昇腾 `PlanMemory` 静态 UB 槽位下的循环转置必然切在 `scf.yield` 上做 ping-pong 拷贝，而非被无拷贝分配绕过）。
    - **有向条件边（`arith.select`）**：仅添加 `trueVal -> res` 与 `falseVal -> res` 的有向转发边，使兄弟分支之间**无通路**，根治经典并查集的兄弟污染问题。
    - **权重模型（`weight`）**：`bytes(value) * 10^loopDepth`，天然将必需拷贝推向循环外、且优先拷贝较小张量，最小化片上带宽开销。
-2. **CEGAR 懒约束主循环（最多 `maxRounds = 16` 轮）**：
-   - 初始假设所有非硬边均可就地复用（0 拷贝）。
-   - 每轮扫描当前残余图中所有 `(read, writer)` 对：
+3. **CEGAR 懒约束主循环（最多 `maxRounds = 16` 轮）**：
+   - 初始假设所有非硬边均可就地复用（0 拷贝），且**不急切预克隆多用 `tensor.empty()`**（改为按需惰性切割，避免无冲突顺序复用产生多余 `alloc`）。
+   - 每轮扫描当前残余图中所有 `(read, writer)` 对（跳过区域转发 op 如 `scf.yield`/`scf.condition` 与零内存读元数据 `annotation.*`）：
      - 过滤直接 `tensor.empty()` 读操作数（未初始化毒值，无历史数据需保护）；
-     - 过滤前向 SSA 生产者（`isForwardSSAProducer`）；
-     - 同 `func.call` 的 `(readArg, writeArg)` 交由 `checkCalleeArgsRaWConflict` 精确判定；
-     - 同 `tensor.insert_slice` 的 `(source, dest)` 若 `isNoOpInsertSlice`（追溯至同一 `extract_slice`，允许穿过“唯一结果别名且内部零拷贝”的 `func.call` 与成对 `collapse_shape`/`expand_shape`），免切；
+     - **结构化锚点前向 SSA 判定（`isForwardSSAProducer`）**：`forwardSSAPath` 严格不跨越任何循环回边（支持 `for`/`if`/`while`/`scope`），只要 `writer` 或其不包裹 `readOp` 的结构化祖先支配 `readOp`，即可安全放行循环内外的直连“生产→消费”链条；
+     - **纯逐元素同 Op 原地安全（`isInPlaceSafeElementwise`）**：对满足官方 `hivm::detail::isElemwiseNaryOpImpl`、同类型且无 `broadcast`/`transpose` 属性的向量算子，放行同 op `ins` 与 `outs` 原地复用；
+     - 同 `func.call` 的 `(readArg, writeArg)` 交由 `checkCalleeArgsRaWConflict` 精确判定；同 `hivm.hir.custom` 的同 SSA 值原地操作数免切；
+     - 同 `tensor.insert_slice` 的 `(source, dest)` 若 `isNoOpInsertSlice`（追溯至同一 `extract_slice`，允许穿过“唯一结果别名且内部零拷贝”的 `func.call`、成对 `collapse_shape`/`expand_shape`、绑定 `outs` 的就地 DPS 算子如 `fixpipe`/`vmul`/`store`、以及 `vector.transfer_write`），免切；
      - 其余对交由 `SliceConflictOracle::checkSliceRaWConflict` 验证。
    - 若确认存在真冲突，通过 BFS `shortestPath` 抽取最短有效通路作为**最小冲突核心（Conflict Core / Cut）** 加入约束集。
    - 调用 `solveCuts` 求解**加权最小命中集（Weighted Minimum Hitting Set）**：
      - 参与冲突的可割边数 ≤ `exactEdgeLimit`（默认 25）时，使用**精确分支定界（Branch-and-Bound）** 求全局最优最小权重拷贝集合；
      - 超过上限时无缝退化为**单位收益贪心近似**，保证大算子编译时间可控。
+   - **按需零拷贝物化（`materializeCut`）**：对源为未初始化 `tensor.empty()`/`alloc_tensor` 或目标为不读旧值的全覆写 DPS `outs`（通过 `BufferizableOpInterface::bufferizesToMemoryRead` 校验，排除局部写入算子）的割边，仅生成 `copy = false` 的新 `alloc_tensor`（零 `memref.copy`）；其余割边生成精确拷贝（`scope.scope` 预取边严格落在 `scope.return` 之前）。
    - **UB 容量割与短接（Short-Circuiting）**：对符合条件的局部 `tensor.empty() → insert_slice` 候选，按当前函数活跃缓冲估算峰值字节数，若合入后超出 `ubBudgetBytes`（默认 253,952 B = 248 KiB），拒绝短接并记录 `shortCircuitsRejectedForUB` / `capacityCutsAdded`。
    - **单调收敛性**：每轮至少新增一条未被当前解命中的割集，必然在有限步内收敛。
 
@@ -250,14 +256,14 @@
 
 ## 3. 具体工程实现详述（代码地图与精确行号索引）
 
-### 3.1 文件总览（12 个核心文件，3,721 行新增）
+### 3.1 文件总览（核心 Bufferization + 管线接入）
 
 | 文件路径（相对仓库根） | 行数 | 职责 |
 |---|---:|---|
 | `bishengir/include/bishengir/Dialect/Bufferization/Transforms/SliceConflictOracle.h` | 50 | `SliceConflictOracle` 公共接口、`ConflictResult`、`SliceOracleStats` |
 | `bishengir/lib/Dialect/Bufferization/Transforms/SliceConflictOracle.cpp` | 988 | 3 层切片冲突验证 + 跨函数参数 RaW 验证 |
 | `bishengir/include/bishengir/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.h` | 41 | `CEGARBufferizeSolver` 选项、统计结构与入口 |
-| `bishengir/lib/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.cpp` | 1,127 | `to_tensor` 桥接、函数摘要、CEGAR 主求解器、UB 短接与拷贝物化 |
+| `bishengir/lib/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.cpp` | 1,274 | `to_tensor` 桥接、混合输入规范化、函数摘要、CEGAR 主求解器、UB 短接与零拷贝物化 |
 | `bishengir/include/bishengir/Dialect/Bufferization/Transforms/InterproceduralLayoutInference.h` | 40 | `kBiShengIRBufferLayoutAttrName`、`LayoutInferenceOptions/Stats`、入口 |
 | `bishengir/lib/Dialect/Bufferization/Transforms/InterproceduralLayoutInference.cpp` | 579 | 调用 DAG 拓扑推导、`StridedLayoutSpec` 格传输、选择性克隆 |
 | `bishengir/lib/Dialect/Bufferization/Transforms/FuncBufferizableOpInterfaceImpl.cpp` | +144 | `FuncOpInterfaceOverwriter`（支持 `StridedLayoutAttr` 与多返回块） |
@@ -265,7 +271,8 @@
 | `bishengir/include/bishengir/Dialect/Bufferization/Transforms/Passes.td` | +34 | `UnifiedCEGARBufferize` Pass TableGen 定义与 10 个 CLI 选项 |
 | `bishengir/include/bishengir/Dialect/Bufferization/Transforms/Passes.h` | +3 | `createUnifiedCEGARBufferizePass()` 声明 |
 | `bishengir/lib/Dialect/Bufferization/Transforms/CMakeLists.txt` | +13 | 源文件注册与 `MLIRPresburger`、`BiShengIRHIVMDialect` 等库链接 |
-| `bishengir/test/Dialect/Bufferization/unified-cegar-bufferize.mlir` | 471 | 16 组端到端 FileCheck 测试（默认 + 紧 UB 双校验） |
+| `bishengir/test/Dialect/Bufferization/unified-cegar-bufferize.mlir` | 505 | 17 组端到端 FileCheck 测试（默认 + 紧 UB 双校验） |
+| `bishengir/include/bishengir/Tools/bishengir-compile/Options.td` + HIVM Pipelines (6 文件) | +108 | `--enable-unified-cegar-bufferize` 接入全部 4 条 HIVM 管线 + 端到端测试 `hivm-unified-cegar-bufferization-pipeline.mlir` |
 
 ---
 
@@ -294,29 +301,34 @@
 
 ### 3.3 组件 B：`CEGARBufferizeSolver` 关键函数索引
 
-位置：`bishengir/lib/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.cpp`
+位置：`bishengir/lib/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.cpp`（1,274 行）
 
-- **数据模型与函数摘要（L30–L177）**：
-  - `Edge`（L30）：封装有向别名边及其操作数、权重、硬边标志、切割状态。
-  - `CalleeSummary`（L41）与 `summarize`（L104）：在调用图后序遍历中自底向上汇总每个函数的 `argReads`、`argWrites`、`resultAliases`（精确追踪结果可能别名哪些参数，用于跨函数 RaW 建模及 `isNoOpInsertSlice` 门控）。
-  - `bytes`（L154）& `weight`（L165）：按元素位宽计算字节数并按循环深度指数加权。
-- **`to_tensor` 内部桥接（L184–L315，解决 #549）**：
-  - `tracesMemrefWrite`（L184）：沿 memref 使用链穿透 `scf.for`/`scf.if`/`arith.select`/`memref.subview`/`memref.cast` 等，检测是否存在 memref 级写操作（如 `hivm.hir.load`、`hivm.hir.store`、`memref.store` 等）；同时检查跨 memory space 隔离需求。
-  - `bridgeToTensor`（L271）：仅对确有冲突写或跨内存空间的 `bufferization.to_tensor` 插入受控缓冲拷贝，避免 `-normalize-to-tensor` 在循环块参数上崩溃。
-- **等价视图与同 Op 安全性门控（L316–L398）**：
-  - `uniqueInPlaceCallInput`（L325）：仅当被调函数满足 **① 结果唯一别名至参数 `k`、② 所有退出均源自参数 `k`、③ 被调函数内部 CEGAR 零切割（未分配新缓冲）** 三个强前提时，才穿透 `func.call` 还原实参。
-  - `isNoOpInsertSlice`（L355）：识别 `extract_slice → [expand_shape] → call @vf → [collapse_shape] → insert_slice` 写回原完全一致子视图的模式（上游 #475 及 Triton `conv1d_3d` 的核心模式），放行同 op 自拷贝而不误放转置（Block 4）。
-- **构图与路径/前向 SSA 判定（L399–L697）**：
-  - `gatherEdges`（L399）：收集函数内全部转发/别名边（含 `scf.for`、`scf.if`、`arith.select` 有向边、`scope.scope`/`scope.return` 预取边、`func.call` 摘要边、DPS 算子 `outs` 边等）。
-  - `forwardSSAPath`（L553）& `isForwardSSAProducer`（L645）：避免将前向定义者误判为写后读覆盖者。
-  - `shortestPath`（L667）：BFS 提取冲突对之间的最短活跃边路径作为最小割。
-- **最小命中集与 UB 容量割（L710–L866）**：
-  - `solveCuts`（L710）：≤ `exactEdgeLimit` 边跑精确分支定界，超过则回退加权贪心。
-  - `applyShortCircuiting`（L791）：识别局部 `tensor.empty()` 到目的切片的短接机会，按 `ubBudgetBytes` 核算峰值 UB 占用，超预算则插入容量割并回退。
-  - `materializeCut`（L840）：按边类型精确插入 `bufferization.alloc_tensor copy(...)`（包含 `scope.scope` 预取边时将拷贝严格留在 `scope.return` 之前）。
-- **主驱动与死写清理**：
-  - `solveFunction`（L867）：单调 CEGAR 主循环（记录 `calleeHasCuts` 供上游调用者门控）。
-  - `eraseDeadTensorWrites`（L1065）& `CEGARBufferizeSolver::run`（L1082）。
+- **数据模型与函数摘要（L33–L186）**：
+  - `Edge`（L33）：封装有向别名边及其操作数、权重、硬边标志、切割状态。
+  - `CalleeSummary`（L44）与 `summarize`（L107）：在调用图后序遍历中自底向上汇总每个函数的 `argReads`、`argWrites`、`resultAliases`（精确追踪结果可能别名哪些参数，用于跨函数 RaW 建模及 `isNoOpInsertSlice` 门控）。
+  - `bytes`（L157）& `weight`（L168）：按元素位宽计算字节数并按循环深度指数加权。
+- **`to_tensor` 内部桥接（L187–L308，解决 #549）**：
+  - `tracesMemrefWrite`（L187）：沿 memref 使用链穿透 `scf.for`/`scf.if`/`arith.select`/`memref.subview`/`memref.cast` 等，检测 memref 级写操作与多 `to_tensor` 别名（保守返回写暴露，不报错中止）；同时检查跨 memory space 隔离需求。
+  - `bridgeToTensor`（L270）：仅对确有冲突写或跨内存空间的 `bufferization.to_tensor` 插入受控缓冲拷贝，避免 `-normalize-to-tensor` 在循环块参数上崩溃。
+- **等价视图与同 Op 安全性门控（L309–L410）**：
+  - `uniqueInPlaceCallInput`（L318）：仅当被调函数满足 **① 结果唯一别名至参数 `k`、② 所有退出均源自参数 `k`、③ 被调函数内部 CEGAR 零切割（未分配新缓冲）** 三个强前提时，才穿透 `func.call` 还原实参。
+  - `isNoOpInsertSlice`（L348）：识别 `extract_slice → [expand_shape / 就地 DPS outs / vector.transfer_write / call @vf] → [collapse_shape] → insert_slice` 写回原完全一致子视图的模式（覆盖 #475 Triton `conv1d_3d` 与 FlashAttention `fixpipe/vmul/store`），放行同 op 自拷贝而不误放转置（Block 4）。
+- **构图、前向 SSA 与逐元素安全判定（L411–L765）**：
+  - `gatherEdges`（L411）：收集函数内全部转发/别名边（含 `scf.for`、`scf.if`、`scf.while`+`scf.condition`、`arith.select` 有向边、`scope.scope`/`scope.return` 预取边、`func.call` 摘要边、DPS `outs` 边及 `hivm.hir.custom` 不可割 `inplace_outs` 边）。
+  - `forwardSSAPath`（L575）：不跨越任何循环回边的前向 SSA 路径追踪（支持 `for`/`if`/`while`/`condition`/`scope`）。
+  - `isInPlaceSafeElementwise`（L686）：基于官方 `hivm::detail::isElemwiseNaryOpImpl` 校验纯逐元素同 op 原地安全（同类型且无 `broadcast`/`transpose`）。
+  - `isForwardSSAProducer`（L697）：通过“不包裹 `readOp` 的结构化祖先锚点支配”统一放行循环内外的直连生产→消费链条。
+  - `shortestPath`（L723）：BFS 提取冲突对之间的最短活跃边路径作为最小割。
+- **可割性门控、最小命中集与零拷贝物化（L766–L949）**：
+  - `cuttable`（L766）：排除单用 `tensor.empty()` 边（守住昇腾 `PlanMemory` 静态槽位安全）与不可割硬边；允许按需切割多用 `tensor.empty()` 边。
+  - `solveCuts`（L773）：≤ `exactEdgeLimit` 边跑精确分支定界，超过则回退加权贪心。
+  - `applyShortCircuiting`（L854）：识别局部 `tensor.empty()` 到目的切片的短接机会，按 `ubBudgetBytes` 核算峰值 UB 占用，超预算则插入容量割并回退。
+  - `materializeCut`（L903）：对未初始化源及不读旧值的全覆写 DPS `outs` 生成 `copy=false` 新分配（零冗余拷贝）；其余生成精确拷贝（`scope.scope` 预取边留在 `scope.return` 之前）。
+- **主驱动、死代码清理与混合输入规范化（L950–L1274）**：
+  - `solveFunction`（L950）：单调 CEGAR 主循环（跳过 `scf.condition`、`annotation.*` 元数据、纯逐元素同 op 与 `hivm.hir.custom` 同值 `inplace_outs`；记录 `calleeHasCuts`）。
+  - `eraseDeadTensorWrites`（L1155）：不动点清理死 `vector.transfer_write`、死纯 tensor DPS 算子与死 `tensor.empty`。
+  - `normalizeMixedTensorDpsInputs`（L1193）：仅对 `hivm.hir.v*` 向量算子的只读 `MemRefType` 输入去重包装只读 `bufferization.to_tensor restrict`。
+  - `CEGARBufferizeSolver::run`（L1228）。
 
 ---
 
@@ -422,7 +434,7 @@
      /Users/guoning.huang/code/AscendNPU-IR/bishengir/test/Dialect/Bufferization/bufferize-vf-dynamic-stride.mlir
    ```
 
-### 4.3 `unified-cegar-bufferize.mlir` 全部 16 组测试用例清单
+### 4.3 `unified-cegar-bufferize.mlir` 全部 17 组测试用例清单
 
 | Block | 覆盖问题 | 验证要点 |
 |---:|---|---|
@@ -442,6 +454,7 @@
 | 13 | **#518 跨 VF** | `@init_vf` + 外层 `scf.for` 调用行序 `@test_vf`，`checkCalleeArgsRaWConflict` 证无冲突（`0 copy`） |
 | 14 | **#518 跨 VF (安全守卫)** | 外层 `scf.for` 调用转置 `@test_vf`，精准保留 1 处 `scf.yield` 拷贝，消除 2 处假拷贝 |
 | 15 | **#518 跨 VF 3D 嵌套** | `@fold_slice_into_for` 3D 嵌套循环 VF，无 `FoldSliceIntoScfFor` 实现 `4a/4c → 2a/0c` |
+| 16 | **#549 (P0-2)** | 死混合 `hivm.hir.vadd` (`@select_read_only_mixed_arm`) 清理 + 活跃混合 `memref` 输入 `@live_mixed_memref_input_vadd` 零拷贝规范化 |
 
 ---
 
@@ -506,10 +519,11 @@
 5. **同 Op `func.call` 通用 RaW 循环与 `checkCalleeArgsRaWConflict` 双重判定**：通用 RaW 循环跳过同一 `func.call` 上的 `(read, write)` 对，统一路由给 `checkCalleeArgsRaWConflict`；直接 `tensor.empty()` 操作数不作为需要保值的 RaW 读，但仍作为 `checkCalleeArgsRaWConflict` 的实参参与跨函数冲突检查。
 6. **`scope.scope` / `scope.return` 预取边**：必须保持 `scope.scope` 的转发边与 region-local 拷贝物化，确保 Block 12 的拷贝落在 `scope.return` 之前。
 7. **`annotation` 元数据 op 与 `scf.if`/`scope.scope` 前向 SSA 消费（P0-1 全管线压测修复）**：`annotation.mark` 不产生内存读，必须在 `reads` 收集时跳过；`isForwardSSAProducer` 在 `!common` 分支下需支持 `scf::ForOp` / `scf::IfOp` / `scope::ScopeOp` 产生的支配结果，否则在 Ascend 910 MIX 算子（`auto-mark-matmul-collapse.mlir`）中会误切 `hivm.hir.store` 写往 `alloc_workspace` 的 GM 目的缓冲，导致下游报 `hivm.hir.store only support store ub to gm`。
-8. **全仓压测硬化 3 条铁律（Step 2 2,659 模块压测修复）**：
+8. **全仓压测硬化 4 条铁律（Step 2 2,659 模块压测 + 长尾收口修复）**：
    - `normalizeMixedTensorDpsInputs` 必须严格限定在 `hivm.hir.v*` 向量算子上，切勿包装 `hivm.hir.indirect_load` / `gather_load` / `custom` 等自带专有 memref 接口的算子；
-   - `cloneMultiUseEmptyTensors` 仅克隆独立的非切片 DPS init 目标（防 CSE 合并 `tensor.empty` 产生假别名），切勿拆分 `extract_slice` + `insert_slice` 共享的同一个 `tensor.empty`；
-   - **昇腾 `PlanMemory` 静态槽位安全铁律**：单用的 `tensor.empty()` 边绝不可作为 CEGAR 的切割边（将其替换为无拷贝 `alloc_tensor` 在静态槽位分配器上无法打破循环自覆写环），必须由 `solveCuts` 将割强制落到 `scf.yield` 等真实拷贝边上；同时 `hivm.hir.custom` 显式同 SSA 值的 `inplace_outs` 边标记为不可割。
+   - **多用 `tensor.empty()` 切勿急切预克隆**：急切预克隆会把 FlashAttention 中顺序复用的 `tensor.empty()` 拆成多块独立 `memref.alloc`（导致 `alloc +4%`）；正确做法是保留多用 `tensor.empty()` 由 CEGAR 按需惰性切割，并在 `materializeCut` 中对未初始化源及只写 DPS `outs` 生成 `copy=false` 的零拷贝分配；
+   - **昇腾 `PlanMemory` 静态槽位安全铁律**：单用的 `tensor.empty()` 边绝不可作为 CEGAR 的切割边（将其替换为无拷贝 `alloc_tensor` 在静态槽位分配器上无法打破循环自覆写环），必须由 `cuttable()` / `solveCuts` 将割强制落到 `scf.yield` 等真实拷贝边上；同时 `hivm.hir.custom` 显式同 SSA 值的 `inplace_outs` 边标记为不可割；
+   - **结构化锚点前向 SSA 判定**：`forwardSSAPath` 必须覆盖 `scf.while`/`scf.condition` 且永不跨任何循环回边，`isForwardSSAProducer` 必须基于“不包裹 `readOp` 的结构化祖先支配”而非粗暴的 `common` 标志，才能同时保证循环内直连链零冗余拷贝与循环回边 RaW 100% 安全。
 
 ---
 
