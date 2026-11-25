@@ -2,9 +2,9 @@
 
 > **文档定位**：本文档面向后续接手开发、评审或做昇腾 950 Triton 算子仓验证的工程师与 AI Agent，完整沉淀 **AscendNPU-IR 统一精确 Bufferization 方案（`-unified-cegar-bufferize`）** 的背景问题、核心优化理论、代码级工程实现、构建与复现方式、实测对比数据，以及下一阶段可直接执行的工程任务书。
 >
-> **状态快照（2026-11-26，P0-1 / P0-2 + ARM64 真实 CPU 差分执行 + 2,659 模块全仓压测全部通过）**：单 Pass `-unified-cegar-bufferize`、完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 与 **2,659 模块全仓硬化** 均已完成落地并通过验证：
+> **状态快照（2026-11-26，全仓长尾收口完成，alloc/copy 双降且 0 回归，已具备完整揭榜与实机上板条件）**：单 Pass `-unified-cegar-bufferize`、完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 与 **2,659 模块全仓长尾优化** 均已完成落地并通过验证：
 > - **真实 ARM64 CPU 差分执行验证**：**20/20** 对抗性算子（默认 248 KiB + 紧 512 B UB 共 40 个原生可执行二进制）逐元素与数学真值 / `copy-before-write` 金标准 **0 静默精度错**；
-> - **2,659 个开源仓真实 tensor 模块全量压测**：CEGAR 通过 **2,532** 个（比 Master 多通过 **41** 个）、**Master 通过而 CEGAR 失败 = 0**、**CEGAR 独有崩溃 = 0**、2,491 公共通过模块总 `memref.copy` 降低 **-11.9%**（`916→807`）且编译耗时更快（`61.35s→60.63s`）；
+> - **2,659 个开源仓真实 tensor 模块全量压测**：CEGAR 通过 **2,532** 个（比 Master 多通过 **41** 个）、**Master 通过而 CEGAR 失败 = 0**、**CEGAR 独有崩溃 = 0**、2,491 公共通过模块实现 **`alloc` (`5517→5449`, `-1.2%`) 与 `memref.copy` (`916→670`, `-26.9%`, 净省 246 次) 双降**，且编译耗时更快（`58.97s→58.54s`）；
 > - **全部回归**：**7/7** Bufferization（17/17 组）+ **10/10** HIVM 管线（49 RUNs）+ **6/6** 真实全管线开启 CEGAR 端到端 100% PASS。
 >
 > 下一阶段直接进入 **P1-1（在昇腾 950 实机 + 外部指定 Triton 算子仓开展精度/UB/Cycle 验收）**。
@@ -17,7 +17,7 @@
 |---|---|
 | 本地代码仓库 | `/Users/guoning.huang/code/AscendNPU-IR` |
 | 工作分支 | `feat/unified-cegar-bufferize`（基于上游 `master` `0803b0e`） |
-| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4：`38bc1f4`（P0-1：接入全部 HIVM 管线 `--enable-unified-cegar-bufferize` + 端到端测试）<br>Commit 5：`7f271b2`（文档补充原始问题 IR 案例、三大盲区与理论总映射图）<br>Commit 6：`24da7d6`（P0-2：死纯张量 DPS 清理 + 活跃混合 `memref`/`tensor` DPS 规范化）<br>Commit 7（HEAD）：基于 2,659 模块全仓压测 + 20 组 ARM64 差分执行的 5 项硬化修复（0 回归、0 独有崩溃、总拷贝 `-11.9%`） |
+| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4：`38bc1f4`（P0-1：接入全部 HIVM 管线 `--enable-unified-cegar-bufferize` + 端到端测试）<br>Commit 5：`7f271b2`（文档补充原始问题 IR 案例、三大盲区与理论总映射图）<br>Commit 6：`24da7d6`（P0-2：死纯张量 DPS 清理 + 活跃混合 `memref`/`tensor` DPS 规范化）<br>Commit 7：`7e2834f`（2,659 模块压测硬化修复：0 回归、0 独有崩溃）<br>Commit 8（HEAD）：长尾多拷与冗余分配收口（逐元素同 op 原地安全、`isNoOpInsertSlice` 穿透 DPS/transfer_write、`scf.while` 前向支配、多用 `tensor.empty()` 惰性切割 → 全仓 `copy -26.9%`, `alloc -1.2%`） |
 | LLVM/MLIR 基线 | `third-party/llvm-project` 锁定版本 `llvmorg-19.1.7` + Ascend 补丁 SHA `89964933a2bf8bdb93831de22cbf5b6fc99c54f7`（**零改动 LLVM bufferization 源码**） |
 | 已编译可执行文件 | `/Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/mlir-translate` |
 | 核心 CLI 入口 | 单 Pass：`-unified-cegar-bufferize`（支持 `=print-stats=true`、`=ub-budget-bytes=512`）<br>管线开关：`--enable-unified-cegar-bufferize`（`bishengir-compile`）或 `enable-unified-cegar-bufferize=true`（`--hivm-bufferization-pipeline` / `--lower-hivm-pipeline` / `--hivm-v2-pipeline` / `--optimize-hivm-pipeline`） |
@@ -485,7 +485,10 @@
    - 覆盖：行序切片循环、**转置真冲突（8×8 & 跨 VF）**、前/后向 stencil（`i+1` / `i-1` / 前缀和）、跨 VF 3D 嵌套循环、`#475` 动态步长 + 选择性克隆与 Triton `conv1d_3d`、`scf.if` 新旧值同时存活、`arith.select` 双臂读写、短接 + UB 割、多 `return` 函数、循环前分叉覆写、`to_tensor`+`memref.store`、2D 重叠滑动窗口；
    - **实测结果**：**20/20 × 2 模式 = 40 个原生 ARM64 二进制 100% 数值一致（最大浮点误差 ≤ `7.7e-6`，0 静默精度错）**。
 2. **Step 2：开源仓全量 2,659 个含 `tensor<...>` 模块批量压测**（脚本：`/Users/guoning.huang/Documents/deepseek-harness/default-workspace/run_corpus_stress_test.py`）
-   - **公共通过模块（2,491 个）**：Master `memref.copy = 916`（61.35s）vs CEGAR **`memref.copy = 807`（`-109`, `-11.9%`, 60.63s 更快）**；
+   - **公共通过模块（2,491 个）**：
+     - `memref.copy`：Master `916` → CEGAR **`670`（`-246`, `-26.9%`）**（238 模块正向省 322 次，仅 67 个长尾模块 +76 次，单模块最大差值 ≤ +3）；
+     - `memref.alloc`：Master `5,517` → CEGAR **`5,449`（`-68`, `-1.2%`，alloc 与 copy 双降）**；
+     - 总编译耗时：Master `58.97s` → CEGAR **`58.54s`（略快于 Master）**；
    - **CEGAR 通过 / Master 失败**：**41 个**真实模块；
    - **Master 通过 / CEGAR 失败**：**0 / 2,659（零回归）**；
    - **CEGAR 独有崩溃**：**0 / 2,659**（唯一崩溃 `tile-and-bind-sub-block.mlir#55` 为上游 HIVM `bufferizeDestinationStyleOpInterface` 固有缺陷，Master 与 CEGAR 均崩溃）。

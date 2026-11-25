@@ -1,6 +1,7 @@
 //===- CEGARBufferizeSolver.cpp - Monotone copy constraint solver ----------===//
 #include "bishengir/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVM/IR/HIVMTraits.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "bishengir/Dialect/Utils/Util.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -361,6 +362,25 @@ static bool isNoOpInsertSlice(tensor::InsertSliceOp insert,
       source = castOp.getSource();
       continue;
     }
+    if (auto transfer = source.getDefiningOp<vector::TransferWriteOp>()) {
+      if (transfer.getSource().getType() != insert.getSource().getType() ||
+          transfer.getResult().getType() != source.getType())
+        return false;
+      source = transfer.getSource();
+      continue;
+    }
+    if (auto result = dyn_cast<OpResult>(source)) {
+      if (auto dps = dyn_cast<DestinationStyleOpInterface>(result.getOwner());
+          dps && !isa<tensor::InsertSliceOp>(result.getOwner()) &&
+          result.getResultNumber() <
+              static_cast<unsigned>(dps.getNumDpsInits())) {
+        Value init = dps.getDpsInitOperand(result.getResultNumber())->get();
+        if (init.getType() == source.getType()) {
+          source = init;
+          continue;
+        }
+      }
+    }
     if (Value input = uniqueInPlaceCallInput(source, summaries, copyFree)) {
       source = input;
       continue;
@@ -485,6 +505,10 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
       for (unsigned i = 0; i < condition.getArgs().size(); ++i)
         addEdge(edges, condition.getArgs()[i], whileOp.getAfterArguments()[i],
                 &condition->getOpOperand(i + 1), condition);
+      for (unsigned i = 0; i < condition.getArgs().size() &&
+                           i < whileOp.getNumResults(); ++i)
+        addEdge(edges, condition.getArgs()[i], whileOp.getResult(i), nullptr,
+                op);
       auto yield = whileOp.getYieldOp();
       for (unsigned i = 0; i < yield.getNumOperands(); ++i)
         addEdge(edges, yield.getOperand(i), whileOp.getBeforeArguments()[i],
@@ -563,6 +587,20 @@ static bool forwardSSAPath(Value from, Value to, ArrayRef<Edge> edges) {
         for (unsigned i = 0; i < loop.getInitArgs().size(); ++i)
           if (&use == &loop.getInitArgsMutable()[i])
             worklist.push_back(loop.getRegionIterArgs()[i]);
+      } else if (auto whileOp = dyn_cast<scf::WhileOp>(op)) {
+        for (unsigned i = 0; i < whileOp.getInits().size(); ++i)
+          if (&use == &whileOp.getInitsMutable()[i])
+            worklist.push_back(whileOp.getBeforeArguments()[i]);
+      } else if (auto cond = dyn_cast<scf::ConditionOp>(op)) {
+        if (use.getOperandNumber() > 0) {
+          unsigned i = use.getOperandNumber() - 1;
+          if (auto whileOp = dyn_cast<scf::WhileOp>(cond->getParentOp())) {
+            if (i < whileOp.getAfterArguments().size())
+              worklist.push_back(whileOp.getAfterArguments()[i]);
+            if (i < whileOp.getNumResults())
+              worklist.push_back(whileOp.getResult(i));
+          }
+        }
       } else if (auto yield = dyn_cast<scf::YieldOp>(op)) {
         unsigned i = use.getOperandNumber();
         if (auto loop = dyn_cast<scf::ForOp>(yield->getParentOp())) {
@@ -571,8 +609,13 @@ static bool forwardSSAPath(Value from, Value to, ArrayRef<Edge> edges) {
         } else if (auto ifOp = dyn_cast<scf::IfOp>(yield->getParentOp())) {
           if (i < ifOp.getNumResults())
             worklist.push_back(ifOp.getResult(i));
+        } else if (auto whileOp = dyn_cast<scf::WhileOp>(yield->getParentOp())) {
+          // Forward only to the loop exit result, never back across the
+          // while backedge into before/after block arguments.
+          if (i < whileOp.getNumResults())
+            worklist.push_back(whileOp.getResult(i));
         }
-        // Never revisit a for iter_arg through its yield: that crosses a
+        // Never revisit a loop iter_arg through its yield: that crosses a
         // loop backedge and mistakes a future value for an earlier one.
       } else if (isa<scope::ReturnOp>(op)) {
         if (auto scopeOp = dyn_cast<scope::ScopeOp>(op->getParentOp()))
@@ -640,6 +683,17 @@ static bool disjointOuterSliceIterations(Value readVal, OpOperand *read,
   return false;
 }
 
+static bool isInPlaceSafeElementwise(Operation *op, OpOperand *read,
+                                     OpOperand *write) {
+  if (!hivm::detail::isElemwiseNaryOpImpl(op) ||
+      read->get().getType() != write->get().getType())
+    return false;
+  auto broadcast = op->getAttrOfType<DenseI64ArrayAttr>("broadcast");
+  auto transpose = op->getAttrOfType<DenseI64ArrayAttr>("transpose");
+  return (!broadcast || broadcast.empty()) &&
+         (!transpose || transpose.empty());
+}
+
 static bool isForwardSSAProducer(Value edgeTo, OpOperand *read,
                                  Operation *writer, DominanceInfo &dominance,
                                  ArrayRef<Edge> edges) {
@@ -647,22 +701,22 @@ static bool isForwardSSAProducer(Value edgeTo, OpOperand *read,
   if (!forwardSSAPath(edgeTo, readVal, edges))
     return false;
   Operation *readOp = read->getOwner();
-  SmallVector<Operation *> writerLoops;
-  for (Operation *parent = writer->getParentOp(); parent;
-       parent = parent->getParentOp())
-    if (isa<scf::ForOp, scf::WhileOp>(parent))
-      writerLoops.push_back(parent);
-  bool common = false;
-  for (Operation *parent = readOp->getParentOp(); parent;
-       parent = parent->getParentOp())
-    common |= llvm::is_contained(writerLoops, parent);
-  if (!common) {
-    if (dominance.dominates(writer, readOp))
-      return true;
-    Operation *def = readVal.getDefiningOp();
-    return def && isa<scf::ForOp, scf::IfOp, scope::ScopeOp>(def) &&
-           dominance.dominates(def, readOp);
+  // forwardSSAPath never crosses any loop backedge. Therefore, if `writer`
+  // (or an enclosing structured op of `writer` that does not enclose `readOp`)
+  // dominates `readOp`, `writer` produces `edgeTo` strictly before `readOp`
+  // consumes `readVal` on every dynamic iteration without re-executing in
+  // between.
+  Operation *anchor = writer;
+  while (anchor && !dominance.dominates(anchor, readOp)) {
+    Operation *parent = anchor->getParentOp();
+    if (!parent ||
+        !isa<scf::ForOp, scf::IfOp, scf::WhileOp, scope::ScopeOp>(parent) ||
+        parent->isAncestor(readOp))
+      break;
+    anchor = parent;
   }
+  if (anchor && dominance.dominates(anchor, readOp))
+    return true;
   return disjointOuterSliceIterations(readVal, read, writer);
 }
 
@@ -921,7 +975,7 @@ static LogicalResult solveFunction(func::FuncOp func,
       // init as a read inside the loop creates a spurious cross-iteration RaW
       // cut even when every inserted row is disjoint.
       if (isa<arith::SelectOp, scf::ForOp, scf::IfOp, scf::WhileOp,
-              scf::YieldOp, scope::ReturnOp, func::ReturnOp,
+              scf::ConditionOp, scf::YieldOp, scope::ReturnOp, func::ReturnOp,
               tensor::ExtractSliceOp, tensor::ExpandShapeOp,
               tensor::CollapseShapeOp, tensor::CastOp, tensor::BitcastOp>(op))
         return;
@@ -964,6 +1018,8 @@ static LogicalResult solveFunction(func::FuncOp func,
             (read->getOwner() == writer && isa<func::CallOp>(writer)) ||
             (read->getOwner() == writer && isa<hivm::CustomOp>(writer) &&
              read->get() == edge.operand->get()) ||
+            (read->getOwner() == writer &&
+             isInPlaceSafeElementwise(writer, read, edge.operand)) ||
             oracle.areMutuallyExclusive(read->getOwner(), writer) ||
             isForwardSSAProducer(edge.to, read, writer, dominance, edges))
           continue;
@@ -1134,39 +1190,6 @@ static void eraseDeadTensorWrites(ModuleOp module) {
   }
 }
 
-static void cloneMultiUseEmptyTensors(ModuleOp module) {
-  OpBuilder builder(module.getContext());
-  SmallVector<tensor::EmptyOp> empties;
-  module.walk([&](tensor::EmptyOp empty) { empties.push_back(empty); });
-  for (tensor::EmptyOp empty : empties) {
-    Value result = empty.getResult();
-    if (result.use_empty() || result.hasOneUse())
-      continue;
-    // Clone independent DPS init destinations (e.g. CSE-merged tensor.empty
-    // feeding unrelated vector ops), while keeping extract_slice/insert_slice
-    // view pairs bound to the same backing tensor.empty.
-    SmallVector<OpOperand *> dpsInitUses;
-    unsigned totalUses = 0;
-    for (OpOperand &use : result.getUses()) {
-      ++totalUses;
-      Operation *owner = use.getOwner();
-      auto dps = dyn_cast<DestinationStyleOpInterface>(owner);
-      if (dps && dps.isDpsInit(&use) &&
-          !isa<tensor::InsertSliceOp, tensor::InsertOp,
-               vector::TransferWriteOp>(owner))
-        dpsInitUses.push_back(&use);
-    }
-    if (dpsInitUses.empty())
-      continue;
-    unsigned startIdx = (dpsInitUses.size() == totalUses) ? 1 : 0;
-    builder.setInsertionPoint(empty);
-    for (unsigned i = startIdx; i < dpsInitUses.size(); ++i) {
-      Operation *clone = builder.clone(*empty.getOperation());
-      dpsInitUses[i]->set(clone->getResult(0));
-    }
-  }
-}
-
 static void normalizeMixedTensorDpsInputs(ModuleOp module) {
   OpBuilder builder(module.getContext());
   module.walk([&](Operation *op) {
@@ -1206,7 +1229,6 @@ LogicalResult CEGARBufferizeSolver::run(ModuleOp module,
                                          CEGARSolverStats *outStats) {
   CEGARSolverStats stats;
   eraseDeadTensorWrites(module);
-  cloneMultiUseEmptyTensors(module);
   if (failed(bridgeToTensor(module, stats)))
     return failure();
   normalizeMixedTensorDpsInputs(module);
