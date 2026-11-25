@@ -159,4 +159,38 @@ def BufferizeModuleOp : Pass<"bufferize-module-op", "mlir::ModuleOp"> {
   ];
 }
 
+def UnifiedCEGARBufferize : Pass<"unified-cegar-bufferize", "mlir::ModuleOp"> {
+  let summary = "Solve tensor copy constraints and bufferize functions once";
+  let constructor = "bishengir::bufferization::createUnifiedCEGARBufferizePass()";
+  let dependentDialects = ["mlir::bufferization::BufferizationDialect",
+                           "mlir::memref::MemRefDialect",
+                           "mlir::tensor::TensorDialect",
+                           "mlir::func::FuncDialect",
+                           "mlir::arith::ArithDialect",
+                           "mlir::cf::ControlFlowDialect",
+                            "mlir::scf::SCFDialect"];
+  let options = [
+    Option<"enforcePlanMemoryReuse", "enforce-plan-memory-reuse", "bool", "true",
+           "Enforce PlanMemory loop and branch slot contracts">,
+    Option<"enableShortCircuiting", "enable-short-circuiting", "bool", "true",
+           "Bind eligible tensor.empty producers to destination slices">,
+    Option<"ubBudgetBytes", "ub-budget-bytes", "int64_t", "253952",
+           "UB peak capacity (zero disables budget)">,
+    Option<"enableLayoutInference", "enable-layout-inference", "bool", "true",
+           "Infer function argument and result memref layouts">,
+    Option<"maxClonesPerFunc", "max-clones-per-func", "unsigned", "4",
+           "Maximum selective layout clones per function">,
+    Option<"allowReturnAllocsFromLoops", "allow-return-allocs-from-loops", "bool", "true",
+           "Allow loop results backed by allocations">,
+    Option<"allowUnknownOps", "allow-unknown-ops", "bool", "true",
+           "Allow unregistered bufferization interfaces">,
+    Option<"cegarMaxRounds", "cegar-max-rounds", "unsigned", "16",
+           "Maximum monotone CEGAR rounds">,
+    Option<"cegarExactEdgeLimit", "cegar-exact-edge-limit", "unsigned", "25",
+           "Maximum number of edges for exact hitting set search">,
+    Option<"printStats", "print-stats", "bool", "false",
+           "Print copy, oracle, and layout statistics">
+  ];
+}
+
 #endif // BISHENGIR_DIALECT_BUFFERIZATION_TRANSFORMS_PASSES_TD
