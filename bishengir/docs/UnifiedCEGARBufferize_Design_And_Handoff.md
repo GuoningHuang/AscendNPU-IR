@@ -17,7 +17,7 @@
 |---|---|
 | 本地代码仓库 | `/Users/guoning.huang/code/AscendNPU-IR` |
 | 工作分支 | `feat/unified-cegar-bufferize`（基于上游 `master` `0803b0e`） |
-| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4：`38bc1f4`（P0-1：接入全部 HIVM 管线 `--enable-unified-cegar-bufferize` + 端到端测试）<br>Commit 5：`7f271b2`（文档补充原始问题 IR 案例、三大盲区与理论总映射图）<br>Commit 6：`24da7d6`（P0-2：死纯张量 DPS 清理 + 活跃混合 `memref`/`tensor` DPS 规范化）<br>Commit 7：`7e2834f`（2,659 模块压测硬化修复：0 回归、0 独有崩溃）<br>Commit 8（HEAD）：长尾多拷与冗余分配收口（逐元素同 op 原地安全、`isNoOpInsertSlice` 穿透 DPS/transfer_write、`scf.while` 前向支配、多用 `tensor.empty()` 惰性切割 → 全仓 `copy -26.9%`, `alloc -1.2%`） |
+| 核心 Commit 拆分 | 纯平台无关代码提交（Linux/950 上游可直接按序 cherry-pick）：<br>`c464f3e`（12 个核心实现与测试）→ `38bc1f4`（P0-1 全 HIVM 管线接入）→ `24da7d6`（P0-2 混合 DPS 规范化）→ `7e2834f`（2,659 模块压测硬化）→ `093f2dc`（长尾收口，全仓 `copy -26.9%` / `alloc -1.2%`）<br>macOS 本地编译专用（提 Linux PR 时剥离）：`94f3b12`（仅 `BishengLlcBridge.cpp` 8 行）<br>设计文档提交：`c9dfdc5` → `7f271b2` → `2b19ae3` → 本次最终全篇校验提交 |
 | LLVM/MLIR 基线 | `third-party/llvm-project` 锁定版本 `llvmorg-19.1.7` + Ascend 补丁 SHA `89964933a2bf8bdb93831de22cbf5b6fc99c54f7`（**零改动 LLVM bufferization 源码**） |
 | 已编译可执行文件 | `/Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/mlir-translate` |
 | 核心 CLI 入口 | 单 Pass：`-unified-cegar-bufferize`（支持 `=print-stats=true`、`=ub-budget-bytes=512`）<br>管线开关：`--enable-unified-cegar-bufferize`（`bishengir-compile`）或 `enable-unified-cegar-bufferize=true`（`--hivm-bufferization-pipeline` / `--lower-hivm-pipeline` / `--hivm-v2-pipeline` / `--optimize-hivm-pipeline`） |
@@ -171,13 +171,14 @@
 输入 Tensor/混合 ModuleOp
   │
   ├─► [Phase 1] CEGARBufferizeSolver::run()
-  │     ├─ 1.1 bridgeToTensor(): 跨 SCF/select 追踪 memref 写副作用 & memspace 隔离 (#549)
-  │     ├─ 1.2 调用图后序遍历 + summarize(): 计算被调函数精确读/写/结果别名摘要
-  │     ├─ 1.3 逐函数构建有向转发/别名图 (含 PlanMemory 硬边 + arith.select 有向边)
-  │     ├─ 1.4 单调 CEGAR 循环 (每轮找 RaW 冲突核心 → 调用 SliceConflictOracle 过滤伪冲突
-  │     │       → 加权最小命中集 solveCuts() → 检查 UB 248 KiB 容量割)
-  │     ├─ 1.5 materializeCut(): 在最优边/scope 内精准物化 alloc_tensor(copy=...)
-  │     └─ 1.6 eraseDeadTensorWrites(): 清理死掉的纯张量写操作
+  │     ├─ 1.1 eraseDeadTensorWrites(): 不动点清理死纯张量写算子与死 tensor.empty
+  │     ├─ 1.2 bridgeToTensor(): 跨 SCF/select 追踪 memref 写副作用 & memspace 隔离 (#549)
+  │     ├─ 1.3 normalizeMixedTensorDpsInputs(): 规范化 hivm.hir.v* 只读 memref 输入 (P0-2)
+  │     ├─ 1.4 调用图后序遍历 + summarize(): 计算被调函数精确读/写/结果别名摘要
+  │     ├─ 1.5 逐函数构建有向转发/别名图 (PlanMemory 硬边 + arith.select 有向边 + while/scope + custom 不可割边)
+  │     ├─ 1.6 单调 CEGAR 循环 (每轮找 RaW 冲突核心 → 逐元素同 op / 结构化锚点前向 SSA / isNoOpInsertSlice /
+  │     │       SliceConflictOracle 过滤伪冲突 → cuttable 门控 + 加权最小命中集 solveCuts() → UB 248 KiB 容量割)
+  │     └─ 1.7 materializeCut(): 未初始化源与只写 DPS outs 零拷贝分配 (copy=false)，其余精准物化拷贝
   │
   ├─► [Phase 2] runInterproceduralLayoutInference()   (#475)
   │     ├─ 2.1 调用图 DAG 检测 + 拓扑序遍历（拒绝递归调用图）
@@ -385,16 +386,21 @@
 ```text
 0803b0e (master) !5426 merge fix/cann91-simt-debug-compat into master
    │
-   ├─► c464f3e  feat(bufferization): add Unified CEGAR-Bufferize pass, slice oracle,
-   │            and interprocedural layout inference   [12 个纯平台无关核心文件，PR 主体]
-   │
-   ├─► 94f3b12  build(macos): guard Linux-only dlmopen/dlinfo in BishengLlcBridge
-   │            [仅 1 个文件 8 行，macOS 本地编译兼容，提交 Linux 上游 PR 时可剥离]
-   │
-   └─► (HEAD)   docs(bufferization): add Unified CEGAR-Bufferize design and AI handoff guide
+   ├─► c464f3e  feat(bufferization): 核心 CEGAR-Bufferize Pass、Oracle、Layout 推导与 16 组测试 [PR 核心 1]
+   ├─► 94f3b12  build(macos): BishengLlcBridge.cpp 8 行 dlopen 兼容 [仅 macOS 本地，提 Linux PR 时跳过]
+   ├─► c9dfdc5  docs(bufferization): 初版设计与交接文档
+   ├─► 38bc1f4  feat(hivm): 接入全部 4 条 HIVM 管线 (--enable-unified-cegar-bufferize) 与端到端测试 [PR 核心 2]
+   ├─► 7f271b2  docs(bufferization): 补全原始问题 IR 案例、三大盲区与理论总映射图
+   ├─► 24da7d6  fix(bufferization): P0-2 死/活混合 memref-input tensor DPS 规范化与 Block 16 [PR 核心 3]
+   ├─► 7e2834f  fix(bufferization): 2,659 模块压测硬化（0 回归、0 独有崩溃） [PR 核心 4]
+   ├─► 093f2dc  perf(bufferization): 长尾收口（全仓 copy -26.9%、alloc -1.2%） [PR 核心 5]
+   └─► 2b19ae3+ docs(bufferization): 文档方法/行号/全量实测数据同步校验
 ```
 
-> **提示**：如向 Linux/Ascend 上游仓库提 PR，直接 `git cherry-pick c464f3e`（加文档或按需更新）即可，无需带入 `94f3b12` 的 macOS 补丁。
+> **Linux / 昇腾 950 迁移命令**：按顺序 cherry-pick 5 个纯平台无关代码提交即可（自动剥离 macOS 专用补丁 `94f3b12`）：
+> ```bash
+> git cherry-pick c464f3e 38bc1f4 24da7d6 7e2834f 093f2dc
+> ```
 
 ### 4.2 macOS 本地编译环境备忘（如切换至 Linux 可直接用官方脚本）
 
@@ -413,7 +419,7 @@
    PATH="/Users/guoning.huang/code/AscendNPU-IR/.venv/bin:$PATH" \
      ninja -C /Users/guoning.huang/code/AscendNPU-IR/build -j 14 bishengir-opt FileCheck
 
-   # 运行 16 组 CEGAR-Bufferize 端到端测试（默认 248 KiB 与紧 UB 512 B）
+   # 运行 17 组 CEGAR-Bufferize 端到端测试（默认 248 KiB 与紧 UB 512 B）
    /Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt \
      -split-input-file -unified-cegar-bufferize \
      /Users/guoning.huang/code/AscendNPU-IR/bishengir/test/Dialect/Bufferization/unified-cegar-bufferize.mlir \
@@ -427,6 +433,15 @@
      | /Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck \
        /Users/guoning.huang/code/AscendNPU-IR/bishengir/test/Dialect/Bufferization/unified-cegar-bufferize.mlir \
        --check-prefixes=CHECK,TIGHT
+
+   # 运行完整 Ascend 950 HIVM V2 端到端管线（Vectorize + CEGAR Bufferize + PlanMemory + Sync）
+   /Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt \
+     --pass-pipeline="builtin.module(hivm-v2-pipeline{target=Ascend950PR_9579 enable-unified-cegar-bufferize=true})" \
+     /Users/guoning.huang/code/AscendNPU-IR/bishengir/test/Dialect/HIVM/export-device-v2-pipeline.mlir
+
+   # 运行 20 组原生 ARM64 CPU 差分执行验证与 2,659 模块全仓批量压测
+   python3 /Users/guoning.huang/Documents/deepseek-harness/default-workspace/run_cpu_diff_verify.py
+   python3 /Users/guoning.huang/Documents/deepseek-harness/default-workspace/run_corpus_stress_test.py
 
    # 查看单测统计信息（rounds / raw-cuts / capacity-cuts / copies / clones / self-copies-removed）
    /Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt \
@@ -461,9 +476,10 @@
 ## 5. 端到端验证结果与量化对比数据
 
 ### 5.1 回归测试汇总
-- **7/7 套 `FileCheck` 套件 100% PASS**（零回归）：
-  `unified-cegar-bufferize.mlir`（DEFAULT + TIGHT）、`bufferize-vf-dynamic-stride.mlir`、`bufferize-and-clone-yield-operand.mlir`、`fold-slice-before-bufferize.mlir`、`normailze-toTensorOp.mlir`、`one-shot-buffer-layout.mlir`、`BufferizeSelect.mlir`。
-- 全目录 `bishengir/test/Dialect/Bufferization/` 10 个文件全部验证，其中 `normailze-toTensorOp-crash-loop-arg.mlir` 上游 `-normalize-to-tensor` 预期 `SIGABRT`（`rc=-6`），而 `-unified-cegar-bufferize` 正常通过（`rc=0`，`0 alloc / 0 copy`）。
+- **Bufferization 回归 7/7 套 `FileCheck` 100% PASS**（零回归）：
+  `unified-cegar-bufferize.mlir`（17 组 DEFAULT + TIGHT）、`bufferize-vf-dynamic-stride.mlir`、`bufferize-and-clone-yield-operand.mlir`、`fold-slice-before-bufferize.mlir`、`normailze-toTensorOp.mlir`、`one-shot-buffer-layout.mlir`、`BufferizeSelect.mlir`；全目录 `bishengir/test/Dialect/Bufferization/` 10 个文件全部验证（其中 `normailze-toTensorOp-crash-loop-arg.mlir` 上游 `-normalize-to-tensor` `SIGABRT` `rc=-6`，`-unified-cegar-bufferize` `rc=0` 零分配零拷贝通过）。
+- **HIVM 全管线回归 10/10 套（49 RUNs）+ 6/6 真实全管线开启 CEGAR 端到端 100% PASS**：
+  含 `hivm-unified-cegar-bufferization-pipeline.mlir`（10 RUNs）及 9 套上游 HIVM 管线测试；开启 `enable-unified-cegar-bufferize=true` 覆盖 `hivm-v2-pipeline`（Ascend 950 MIX & Ascend 960）、`lower-hivm-pipeline`（Ascend 950 RegBase）与 `optimize-hivm-pipeline`（Ascend 910B / 910_9382 Triton MIX）。
 
 ### 5.2 真实上游 #475 套件对比（`bufferize-vf-dynamic-stride.mlir`，含真实 Triton `conv1d_3d`）
 
@@ -483,13 +499,13 @@
 
 | 上游测试集 | Master 现状 (`通过 / alloc / copy / 耗时`) | CEGAR 单 Pass (`通过 / alloc / copy / 耗时`) | 收益 |
 |---|---|---|---|
-| `normailze-toTensorOp-crash-loop-arg.mlir` (#549 崩溃) | `0/1` (**SIGABRT**) | **`1/1`**, `0a / 0c` (13.3ms) | 修复崩溃 |
-| `normailze-toTensorOp.mlir` (#549) | `12/12`, `29a / 1c` (148.7ms) | **`12/12`**, **`18a / 0c`** | **100% 通过，-38% alloc，-100% copy** |
-| `fold-slice-before-bufferize.mlir` (#518，不开折叠) | `4/4`, `8a / 14c` (51.3ms) | `4/4`, **`7a / 10c`** (49.6ms) | **-28.6% copy** |
-| `bufferize-and-clone-yield-operand.mlir` (36 组) | `36/36`, `112a / 51c` (494.5ms) | `36/36`, **`109a / 38c`** (488.3ms) | **-25.5% copy，略快** |
-| `one-shot-buffer-layout.mlir` | `1/1`, `4a / 1c` (12.8ms) | `1/1`, `4a / 1c` (12.8ms) | 持平 |
-| `BufferizeSelect.mlir` | `1/1`, `1a / 2c` (12.1ms) | `1/1`, **`0a / 1c`** (11.9ms) | **-100% alloc，-50% copy** |
-| `unified-cegar-bufferize.mlir` (17 组综合) | `14/16` (2 失败), `22a / 21c` | **`17/17`** (DEFAULT & TIGHT 均通过) | **100% 通过，含死/活混合 DPS 用例** |
+| `normailze-toTensorOp-crash-loop-arg.mlir` (#549 崩溃) | `0/1` (**SIGABRT**) | **`1/1`**, `0a / 0c` | 修复崩溃 |
+| `normailze-toTensorOp.mlir` (#549) | `12/12`, `29a / 1c` | **`12/12`**, **`18a / 0c`** | **100% 通过，-38% alloc，-100% copy** |
+| `fold-slice-before-bufferize.mlir` (#518，不开折叠) | `4/4`, `8a / 14c` | `4/4`, **`3a / 3c`** | **-62.5% alloc，-78.6% copy** |
+| `bufferize-and-clone-yield-operand.mlir` (36 组) | `36/36`, `112a / 51c` | `36/36`, **`101a / 31c`** | **-9.8% alloc，-39.2% copy** |
+| `one-shot-buffer-layout.mlir` | `1/1`, `4a / 1c` | `1/1`, `4a / 1c` | 持平 |
+| `BufferizeSelect.mlir` | `1/1`, `1a / 2c` | `1/1`, **`0a / 1c`** | **-100% alloc，-50% copy** |
+| `unified-cegar-bufferize.mlir` (17 组综合) | `14/16` (2 失败), `22a / 21c` | **`17/17`**, **`22a / 8c`** (DEFAULT & TIGHT 均通过) | **100% 通过，含死/活混合 DPS 用例** |
 
 ### 5.4 Step 1（真实 ARM64 CPU 差分执行验证）& Step 2（2,659 模块全仓批量压测）
 
