@@ -469,3 +469,37 @@ module {
     return
   }
 }
+
+// -----
+
+// Mixed memref inputs and a tensor destination are legal in the source IR.
+// Erase a dead tensor computation, and normalize the live one for bufferization.
+// CHECK-LABEL: func.func @select_read_only_mixed_arm(
+// CHECK-NOT: hivm.hir.vadd
+// CHECK-NOT: memref.copy
+// CHECK: return
+// CHECK-LABEL: func.func @live_mixed_memref_input_vadd(
+// CHECK-NOT: memref.copy
+// CHECK-NOT: tensor.
+// CHECK: hivm.hir.vadd ins(%[[SEL:.*]], %[[SEL]] : memref<2x4x16x16xf32, #hivm.address_space<ub>>, memref<2x4x16x16xf32, #hivm.address_space<ub>>)
+// CHECK-NOT: memref.copy
+// CHECK-NOT: tensor.
+// CHECK: return
+module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
+  func.func @select_read_only_mixed_arm(%addr: i64, %cond: i1) -> tensor<2x4x16x16xf32> {
+    %ping = memref.alloc() : memref<2x4x16x16xf32, #hivm.address_space<ub>>
+    %other = hivm.hir.pointer_cast(%addr) : memref<2x4x16x16xf32, #hivm.address_space<ub>>
+    %sel = arith.select %cond, %ping, %other : memref<2x4x16x16xf32, #hivm.address_space<ub>>
+    %e = tensor.empty() : tensor<2x4x16x16xf32>
+    %r = hivm.hir.vadd ins(%sel, %sel : memref<2x4x16x16xf32, #hivm.address_space<ub>>, memref<2x4x16x16xf32, #hivm.address_space<ub>>) outs(%e : tensor<2x4x16x16xf32>) -> tensor<2x4x16x16xf32>
+    %cast = memref.memory_space_cast %ping : memref<2x4x16x16xf32, #hivm.address_space<ub>> to memref<2x4x16x16xf32>
+    %t = bufferization.to_tensor %cast restrict writable : memref<2x4x16x16xf32>
+    return %t : tensor<2x4x16x16xf32>
+  }
+  func.func @live_mixed_memref_input_vadd(%ping: memref<2x4x16x16xf32, #hivm.address_space<ub>>, %other: memref<2x4x16x16xf32, #hivm.address_space<ub>>, %cond: i1) -> tensor<2x4x16x16xf32> {
+    %sel = arith.select %cond, %ping, %other : memref<2x4x16x16xf32, #hivm.address_space<ub>>
+    %e = tensor.empty() : tensor<2x4x16x16xf32>
+    %r = hivm.hir.vadd ins(%sel, %sel : memref<2x4x16x16xf32, #hivm.address_space<ub>>, memref<2x4x16x16xf32, #hivm.address_space<ub>>) outs(%e : tensor<2x4x16x16xf32>) -> tensor<2x4x16x16xf32>
+    return %r : tensor<2x4x16x16xf32>
+  }
+}

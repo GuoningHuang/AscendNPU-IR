@@ -2,7 +2,7 @@
 
 > **文档定位**：本文档面向后续接手开发、评审或做昇腾 950 Triton 算子仓验证的工程师与 AI Agent，完整沉淀 **AscendNPU-IR 统一精确 Bufferization 方案（`-unified-cegar-bufferize`）** 的背景问题、核心优化理论、代码级工程实现、构建与复现方式、实测对比数据，以及下一阶段可直接执行的工程任务书。
 >
-> **状态快照（2026-11-26，P0-1 已完成）**：单 Pass `-unified-cegar-bufferize` 与完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 均已落地编译通过；已打通 `hivm-bufferization-pipeline`、`lower-hivm-pipeline`（Ascend 950 RegBase）、`hivm-v2-pipeline`（Ascend 950/960 V2）与 `optimize-hivm-pipeline`（Ascend 910B/9382），全部 **7/7 套 Bufferization + 10/10 套 HIVM 管线 `FileCheck` 回归 + 6/6 真实全管线开启 CEGAR 端到端测试 100% PASS**。尚未开展 P0-2（`normailze-toTensorOp.mlir` 混合 op 边界）及外部指定 Triton 算子仓与昇腾 950 实机压测。
+> **状态快照（2026-11-26，P0-1 & P0-2 全部完成，开源仓软件侧 100% 闭环）**：单 Pass `-unified-cegar-bufferize`、完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 及 **混合 `memref`/`tensor` DPS 算子规范化（P0-2）** 均已完成落地并通过全部回归；`normailze-toTensorOp.mlir` 达 **12/12 PASS（`-38% alloc`, `0 copy`）**，`unified-cegar-bufferize.mlir` 达 **17/17 组 PASS**，全部 **7/7 Bufferization + 10/10 HIVM 管线 `FileCheck` 回归 + 6/6 真实全管线开启 CEGAR 端到端测试 100% PASS**。下一阶段直接进入 **P1-1（外部指定 Triton 算子仓与昇腾 950 实机精度/性能评测）**。
 
 ---
 
@@ -12,7 +12,7 @@
 |---|---|
 | 本地代码仓库 | `/Users/guoning.huang/code/AscendNPU-IR` |
 | 工作分支 | `feat/unified-cegar-bufferize`（基于上游 `master` `0803b0e`） |
-| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4（HEAD）：完整接入 `HIVMBufferizationPipeline` / `lower-hivm-pipeline` / `hivm-v2-pipeline` / `optimize-hivm-pipeline`（`--enable-unified-cegar-bufferize`）、`annotation`/结构化前向 SSA 修复、端到端管线测试与本文档更新 |
+| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4：`38bc1f4`（P0-1：接入全部 HIVM 管线 `--enable-unified-cegar-bufferize` + 端到端测试）<br>Commit 5：`7f271b2`（文档补充原始问题 IR 案例、三大盲区与理论总映射图）<br>Commit 6（HEAD）：P0-2 死纯张量 DPS 清理 + 活跃混合 `memref`/`tensor` DPS 规范化（`normailze-toTensorOp.mlir` 12/12 PASS） |
 | LLVM/MLIR 基线 | `third-party/llvm-project` 锁定版本 `llvmorg-19.1.7` + Ascend 补丁 SHA `89964933a2bf8bdb93831de22cbf5b6fc99c54f7`（**零改动 LLVM bufferization 源码**） |
 | 已编译可执行文件 | `/Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck` |
 | 核心 CLI 入口 | 单 Pass：`-unified-cegar-bufferize`（支持 `=print-stats=true`、`=ub-budget-bytes=512`）<br>管线开关：`--enable-unified-cegar-bufferize`（`bishengir-compile`）或 `enable-unified-cegar-bufferize=true`（`--hivm-bufferization-pipeline` / `--lower-hivm-pipeline` / `--hivm-v2-pipeline` / `--optimize-hivm-pipeline`） |
@@ -466,14 +466,12 @@
 | 上游测试集 | Master 现状 (`通过 / alloc / copy / 耗时`) | CEGAR 单 Pass (`通过 / alloc / copy / 耗时`) | 收益 |
 |---|---|---|---|
 | `normailze-toTensorOp-crash-loop-arg.mlir` (#549 崩溃) | `0/1` (**SIGABRT**) | **`1/1`**, `0a / 0c` (13.3ms) | 修复崩溃 |
-| `normailze-toTensorOp.mlir` (#549) | `12/12`, `29a / 1c` (148.7ms) | `11/12`*, **`17a / 0c`** (133.7ms) | **-41% alloc，-100% copy** |
+| `normailze-toTensorOp.mlir` (#549) | `12/12`, `29a / 1c` (148.7ms) | **`12/12`**, **`18a / 0c`** | **100% 通过，-38% alloc，-100% copy** |
 | `fold-slice-before-bufferize.mlir` (#518，不开折叠) | `4/4`, `8a / 14c` (51.3ms) | `4/4`, **`7a / 10c`** (49.6ms) | **-28.6% copy** |
 | `bufferize-and-clone-yield-operand.mlir` (36 组) | `36/36`, `112a / 51c` (494.5ms) | `36/36`, **`109a / 38c`** (488.3ms) | **-25.5% copy，略快** |
 | `one-shot-buffer-layout.mlir` | `1/1`, `4a / 1c` (12.8ms) | `1/1`, `4a / 1c` (12.8ms) | 持平 |
 | `BufferizeSelect.mlir` | `1/1`, `1a / 2c` (12.1ms) | `1/1`, **`0a / 1c`** (11.9ms) | **-100% alloc，-50% copy** |
-| `unified-cegar-bufferize.mlir` (16 组综合) | `14/16` (2 失败), `22a / 21c` | **`16/16`**, **`20a / 9c`** | **-57% copy** |
-
-> *注：`normailze-toTensorOp.mlir` 第 6 节 `select_read_only_mixed_arm` 含混合 `memref` 输入与 `tensor` 输出的 `hivm.hir.vadd`，见第 6.2 节 Task P0-2。
+| `unified-cegar-bufferize.mlir` (17 组综合) | `14/16` (2 失败), `22a / 21c` | **`17/17`** (DEFAULT & TIGHT 均通过) | **100% 通过，含死/活混合 DPS 用例** |
 
 ---
 
@@ -505,16 +503,13 @@
   - 全部 10/10 套 HIVM 管线 lit 回归（49 RUNs）通过；
   - 6/6 真实端到端 HIVM 管线开启 `enable-unified-cegar-bufferize=true` 全部 `rc=0` 通过（含 Ascend 950 `export-device-v2-pipeline`、Ascend 960 `fold-transfer-read-after-write` & `hivm-v2-pipeline-sync`、Ascend 910B `hivm-pipeline`、Ascend 910_9382 Triton MIX `auto-mark-matmul-collapse`、Ascend 950 RegBase `cv-pipeline-registry` `lower-hivm-pipeline`）。
 
-#### [P0-2] 修复 `normailze-toTensorOp.mlir` 第 6 节混合 `memref`/`tensor` Op 边界
-- **目标**：使 `normailze-toTensorOp.mlir` 在 `-unified-cegar-bufferize` 下达到 **12/12 全通过**。
-- **根因定位**：第 6 节 `@select_read_only_mixed_arm` 中存在：
-  ```mlir
-  %r = hivm.hir.vadd ins(%sel, %sel : memref<2x4x16x16xf32, #hivm.address_space<ub>>, ...)
-                     outs(%e : tensor<2x4x16x16xf32>) -> tensor<2x4x16x16xf32>
-  ```
-  上游 `HIVM` 的 `BufferizableOpInterface` 校验要求 `hasTensorSemantics()`，因此对混合 `memref` 输入 + `tensor` 输出的 `hivm.hir.*` op 报错 `op does not have tensor semantics`。
-- **建议实现**：检查 `bishengir/lib/Dialect/HIVM/Transforms/BufferizableOpInterfaceImpl.cpp` 与 `NormalizeToTensorOp.cpp` 对只读 memref 输入的处理方式，决定是在 `CEGARBufferizeSolver::bridgeToTensor` 中为混合 `memref` 输入补 `bufferization.to_tensor restrict` 包装，还是在 `HIVM` bufferize 接口中放宽只读 memref 输入语义。
-- **验收标准**：`normailze-toTensorOp.mlir` 全部 12 节在 `-unified-cegar-bufferize` 下 `exit=0` 且通过 MLIR Verifier。
+#### ~~[P0-2] 修复 `normailze-toTensorOp.mlir` 第 6 节混合 `memref`/`tensor` Op 边界~~（✅ 已完成）
+- **已落地改动**：
+  - `bishengir/lib/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.cpp`：
+    1. 通用化 `eraseDeadTensorWrites` 为不动点清理：安全擦除结果全为未使用 `TensorType` 且所有 `outs` 均为 `TensorType` 的死 DPS 算子（排除 `hivm.hir.load`/`store`/`copy`）以及随之变死的 `tensor.empty`；
+    2. 新增 `normalizeMixedTensorDpsInputs`（位于 `bridgeToTensor` 之后）：对活跃的“只读 `MemRefType` 输入 + 纯 `TensorType` 输出” DPS 算子，按每个 op 去重包装一个只读 `bufferization.to_tensor %mem restrict`（`writable=false`），使其无缝满足 `HIVM` 纯 tensor 接口校验并零拷贝还原回原 memref。
+  - `bishengir/test/Dialect/Bufferization/unified-cegar-bufferize.mlir`：新增 Block 16，同时验证死混合 op `@select_read_only_mixed_arm` 与活跃混合 op `@live_mixed_memref_input_vadd`（0 `memref.copy`、0 残留 `tensor.*`）。
+- **验证结果**：`normailze-toTensorOp.mlir` 达 **12/12 PASS**（`alloc=18`, `memref.copy=0`），`normailze-toTensorOp-crash-loop-arg.mlir` `rc=0`，7/7 Bufferization + 10/10 HIVM 管线 + 6/6 全管线 CEGAR 端到端全部 PASS。
 
 #### [P1-1] 昇腾 950 真实 Triton 算子仓批量验证
 - **目标**：对目标 Triton 算子仓导出的 bufferization 前 `.mlir` IR 跑批量对照（Master 15-Pass 管线 vs `--enable-unified-cegar-bufferize`）。

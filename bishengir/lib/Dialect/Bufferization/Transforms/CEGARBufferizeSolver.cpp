@@ -1070,16 +1070,71 @@ static LogicalResult solveFunction(func::FuncOp func,
 }
 
 static void eraseDeadTensorWrites(ModuleOp module) {
-  SmallVector<vector::TransferWriteOp> dead;
-  module.walk([&](vector::TransferWriteOp op) {
-    // A tensor transfer_write with an unused result has no observable write.
-    if (op->getNumResults() == 1 &&
-        isa<TensorType>(op->getResult(0).getType()) &&
-        op->getResult(0).use_empty())
-      dead.push_back(op);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    SmallVector<Operation *> dead;
+    module.walk([&](Operation *op) {
+      if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
+        // A tensor transfer_write with an unused result has no observable write.
+        if (write->getNumResults() == 1 &&
+            isa<TensorType>(write->getResult(0).getType()) &&
+            write->getResult(0).use_empty())
+          dead.push_back(op);
+        return;
+      }
+      if (auto empty = dyn_cast<tensor::EmptyOp>(op)) {
+        if (empty.getResult().use_empty())
+          dead.push_back(op);
+        return;
+      }
+      auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+      if (!dps || isa<hivm::LoadOp, hivm::StoreOp, hivm::CopyOp>(op) ||
+          op->getNumResults() == 0)
+        return;
+      if (llvm::all_of(op->getResults(), [](Value result) {
+            return isa<TensorType>(result.getType()) && result.use_empty();
+          }) &&
+          llvm::all_of(dps.getDpsInits(), [](Value init) {
+            return isa<TensorType>(init.getType());
+          }))
+        dead.push_back(op);
+    });
+    for (Operation *op : llvm::reverse(dead)) {
+      op->erase();
+      changed = true;
+    }
+  }
+}
+
+static void normalizeMixedTensorDpsInputs(ModuleOp module) {
+  OpBuilder builder(module.getContext());
+  module.walk([&](Operation *op) {
+    auto dps = dyn_cast<DestinationStyleOpInterface>(op);
+    if (!dps || isa<hivm::LoadOp, hivm::StoreOp, hivm::CopyOp>(op) ||
+        op->getNumResults() == 0 ||
+        !llvm::all_of(dps.getDpsInits(), [](Value init) {
+          return isa<TensorType>(init.getType());
+        }))
+      return;
+    DenseMap<Value, Value> memToTensor;
+    for (OpOperand *input : dps.getDpsInputOperands()) {
+      Value mem = input->get();
+      auto type = dyn_cast<MemRefType>(mem.getType());
+      if (!type)
+        continue;
+      Value &tensor = memToTensor[mem];
+      if (!tensor) {
+        builder.setInsertionPoint(op);
+        auto tensorType = RankedTensorType::get(type.getShape(),
+                                                type.getElementType());
+        tensor = builder.create<mlir::bufferization::ToTensorOp>(
+            op->getLoc(), tensorType, mem, /*restrict=*/true,
+            /*writable=*/false);
+      }
+      input->set(tensor);
+    }
   });
-  for (auto op : llvm::reverse(dead))
-    op.erase();
 }
 } // namespace
 
@@ -1092,6 +1147,7 @@ LogicalResult CEGARBufferizeSolver::run(ModuleOp module,
   eraseDeadTensorWrites(module);
   if (failed(bridgeToTensor(module, stats)))
     return failure();
+  normalizeMixedTensorDpsInputs(module);
   SliceConflictOracle oracle({options.enablePresburger, 16});
   // Reverse postorder of the call DAG: every known callee is processed before
   // its callers; recursion is conservatively left to OneShot analysis.
