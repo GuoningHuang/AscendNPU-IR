@@ -120,7 +120,8 @@ void buildV2BufferizationPhase(OpPassManager &pm,
   pm.addPass(hfusion::createSimplifyVFArgsPass());
 
   // The v2 pipeline only supports reg-based targets.
-  bufferizationPipelineBase(pm, /*isRegBased=*/true);
+  bufferizationPipelineBase(pm, /*isRegBased=*/true,
+                            options.enableUnifiedCEGARBufferize);
   pm.addPass(createTensorViewToHIVMConversionPass());
   canonicalizationHIVMPipeline(pm);
   pm.addPass(createConvertToHIVMOpPass());

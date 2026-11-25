@@ -35,7 +35,12 @@ using namespace mlir::bufferization;
 namespace mlir {
 namespace hivm {
 
-void bufferizationPipelineBase(OpPassManager &pm, bool isRegBased) {
+void bufferizationPipelineBase(OpPassManager &pm, bool isRegBased,
+                               bool enableUnifiedCEGARBufferize) {
+  if (enableUnifiedCEGARBufferize) {
+    pm.addPass(bishengir::bufferization::createUnifiedCEGARBufferizePass());
+    return;
+  }
   if (isRegBased) {
     // Promote temporary tensors that are read-modify-written inside a nested
     // scf.for into the enclosing loop's iter_args, so that FoldSliceIntoScfFor
@@ -122,7 +127,8 @@ void bufferizationPipeline(OpPassManager &pm,
     }
     pm.addPass(hfusion::createSimplifyVFArgsPass());
   }
-  bufferizationPipelineBase(pm, isRegBased);
+  bufferizationPipelineBase(pm, isRegBased,
+                            hivmPipelineOptions.enableUnifiedCEGARBufferize);
   if (isRegBased && hivmPipelineOptions.enableVfMergeLevel == 2) {
     MergeVecScopeOptions vfMergeOpsOpt;
     vfMergeOpsOpt.mergeLevel = 2;

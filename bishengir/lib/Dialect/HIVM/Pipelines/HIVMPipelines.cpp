@@ -563,6 +563,11 @@ void buildOptimizeHIVMPipeline(OpPassManager &pm,
 
 void registerLowerHIVMPipelines() {
   PassPipelineRegistration<HIVMPipelineOptions>(
+      "hivm-bufferization-pipeline", "Bufferize HIVM tensor IR",
+      [](OpPassManager &pm, const HIVMPipelineOptions &options) {
+        bufferizationPipeline(pm, options);
+      });
+  PassPipelineRegistration<HIVMPipelineOptions>(
       "optimize-hivm-pipeline", "optimize hivm pipeline",
       [](OpPassManager &pm, const HIVMPipelineOptions &options) {
         buildOptimizeHIVMPipeline(pm, options);

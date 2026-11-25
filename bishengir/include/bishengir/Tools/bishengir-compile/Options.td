@@ -82,6 +82,14 @@ def EnableTlaMode : FeatureControlOptions<
   let passGroup = ["HIVM"];
 }
 
+def EnableUnifiedCEGARBufferize : FeatureControlOptions<
+  "Use the unified CEGAR-Bufferize pass in HIVM bufferization pipelines.",
+  "bool",
+  "false"
+> {
+  let passGroup = ["HIVM"];
+}
+
 def EnableBf16 : FeatureControlOptions<
   "Enable native BF16 arithmetic instructions on Ascend 950.",
   "bool",

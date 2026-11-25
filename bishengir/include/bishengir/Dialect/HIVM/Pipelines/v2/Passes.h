@@ -35,6 +35,12 @@ struct V2PipelineOptions : public mlir::PassPipelineOptions<V2PipelineOptions> {
                                           llvm::cl::desc("Run create-preload"),
                                           llvm::cl::init(false)};
 
+  PassOptions::Option<bool> enableUnifiedCEGARBufferize{
+      *this, "enable-unified-cegar-bufferize",
+      llvm::cl::desc("Use the unified CEGAR-Bufferize pass instead of the "
+                     "legacy multi-pass bufferization sequence"),
+      llvm::cl::init(false)};
+
   PassOptions::Option<bool> enableMultiBuffer{
       *this, "enable-multi-buffer",
       llvm::cl::desc("Mark/enable multi-buffering on the unsplit MIX"),

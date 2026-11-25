@@ -2,7 +2,7 @@
 
 > **文档定位**：本文档面向后续接手开发、评审或做昇腾 950 Triton 算子仓验证的工程师与 AI Agent，完整沉淀 **AscendNPU-IR 统一精确 Bufferization 方案（`-unified-cegar-bufferize`）** 的背景问题、核心优化理论、代码级工程实现、构建与复现方式、实测对比数据，以及下一阶段可直接执行的工程任务书。
 >
-> **状态快照（2026-11-26）**：单 Pass `-unified-cegar-bufferize` 核心代码（~4,071 行，12 个文件）已完成落地并通过全部 7/7 套 `FileCheck` 回归（含 16 组端到端用例默认/紧 UB 双模式），在本地 macOS 环境已编出可用 `bishengir-opt` 与 `FileCheck`；尚未接入 `HIVMBufferizationPipeline`，尚未开展外部指定 Triton 算子仓与昇腾 950 实机压测。
+> **状态快照（2026-11-26，P0-1 已完成）**：单 Pass `-unified-cegar-bufferize` 与完整 **HIVM 管线接入（`--enable-unified-cegar-bufferize`）** 均已落地编译通过；已打通 `hivm-bufferization-pipeline`、`lower-hivm-pipeline`（Ascend 950 RegBase）、`hivm-v2-pipeline`（Ascend 950/960 V2）与 `optimize-hivm-pipeline`（Ascend 910B/9382），全部 **7/7 套 Bufferization + 10/10 套 HIVM 管线 `FileCheck` 回归 + 6/6 真实全管线开启 CEGAR 端到端测试 100% PASS**。尚未开展 P0-2（`normailze-toTensorOp.mlir` 混合 op 边界）及外部指定 Triton 算子仓与昇腾 950 实机压测。
 
 ---
 
@@ -12,10 +12,10 @@
 |---|---|
 | 本地代码仓库 | `/Users/guoning.huang/code/AscendNPU-IR` |
 | 工作分支 | `feat/unified-cegar-bufferize`（基于上游 `master` `0803b0e`） |
-| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：本文档 |
+| 核心 Commit 拆分 | Commit 1：`c464f3e`（12 个纯平台无关核心文件 + 测试，可直接 cherry-pick 上游 Linux CI）<br>Commit 2：`94f3b12`（仅 `BishengLlcBridge.cpp` macOS `dlopen` 兼容补丁，提交上游 PR 时可剥离）<br>Commit 3：`c9dfdc5`（初版设计文档）<br>Commit 4（HEAD）：完整接入 `HIVMBufferizationPipeline` / `lower-hivm-pipeline` / `hivm-v2-pipeline` / `optimize-hivm-pipeline`（`--enable-unified-cegar-bufferize`）、`annotation`/结构化前向 SSA 修复、端到端管线测试与本文档更新 |
 | LLVM/MLIR 基线 | `third-party/llvm-project` 锁定版本 `llvmorg-19.1.7` + Ascend 补丁 SHA `89964933a2bf8bdb93831de22cbf5b6fc99c54f7`（**零改动 LLVM bufferization 源码**） |
 | 已编译可执行文件 | `/Users/guoning.huang/code/AscendNPU-IR/build/bin/bishengir-opt`<br>`/Users/guoning.huang/code/AscendNPU-IR/build/bin/FileCheck` |
-| 核心 Pass CLI 名称 | `-unified-cegar-bufferize`（支持 `=print-stats=true`、`=ub-budget-bytes=512` 等选项） |
+| 核心 CLI 入口 | 单 Pass：`-unified-cegar-bufferize`（支持 `=print-stats=true`、`=ub-budget-bytes=512`）<br>管线开关：`--enable-unified-cegar-bufferize`（`bishengir-compile`）或 `enable-unified-cegar-bufferize=true`（`--hivm-bufferization-pipeline` / `--lower-hivm-pipeline` / `--hivm-v2-pipeline` / `--optimize-hivm-pipeline`） |
 | 一键增量编译命令 | `ninja -C /Users/guoning.huang/code/AscendNPU-IR/build -j 14 bishengir-opt FileCheck` |
 | 辅助工作区脚本 | `/Users/guoning.huang/Documents/deepseek-harness/default-workspace/sync_build_and_test.py`（注：代码已直接提交到 Git 仓库，后续接手者可直接改 `/Users/guoning.huang/code/AscendNPU-IR`） |
 
@@ -398,23 +398,23 @@
 4. **同 Op `tensor.insert_slice` 不可一刀切跳过**：必须保留 `isNoOpInsertSlice` 的严格门控（且对 `func.call` 必须同时要求 `uniqueInPlaceCallInput` + `calleeHasCuts == false`），否则会导致 Block 4 类转置冲突漏拷（静默精度错误）。
 5. **同 Op `func.call` 通用 RaW 循环与 `checkCalleeArgsRaWConflict` 双重判定**：通用 RaW 循环跳过同一 `func.call` 上的 `(read, write)` 对，统一路由给 `checkCalleeArgsRaWConflict`；直接 `tensor.empty()` 操作数不作为需要保值的 RaW 读，但仍作为 `checkCalleeArgsRaWConflict` 的实参参与跨函数冲突检查。
 6. **`scope.scope` / `scope.return` 预取边**：必须保持 `scope.scope` 的转发边与 region-local 拷贝物化，确保 Block 12 的拷贝落在 `scope.return` 之前。
+7. **`annotation` 元数据 op 与 `scf.if`/`scope.scope` 前向 SSA 消费（P0-1 全管线压测修复）**：`annotation.mark` 不产生内存读，必须在 `reads` 收集时跳过；`isForwardSSAProducer` 在 `!common` 分支下需支持 `scf::ForOp` / `scf::IfOp` / `scope::ScopeOp` 产生的支配结果，否则在 Ascend 910 MIX 算子（`auto-mark-matmul-collapse.mlir`）中会误切 `hivm.hir.store` 写往 `alloc_workspace` 的 GM 目的缓冲，导致下游报 `hivm.hir.store only support store ub to gm`。
 
 ---
 
 ### 6.2 下一阶段可执行任务书（按优先级排序）
 
-#### [P0-1] 接入 `HIVMBufferizationPipeline` 并跑通全管线测试
-- **目标**：在 `HIVMPipelineOptions` 中增加实验开关 `--enable-unified-cegar-bufferize`（默认 `false` 保兼容，或按需启用），将 `-unified-cegar-bufferize` 接入完整的 HIVM 编译管线。
-- **精确入口文件**：
-  - `bishengir/include/bishengir/Dialect/HIVM/Pipelines/HIVMPipelineBase.h` / `HIVMBufferizationPipeline.h`（添加管线选项 `enableUnifiedCegarBufferize`）
-  - `bishengir/lib/Dialect/HIVM/Pipelines/HIVMBufferizationPipeline.cpp`（L38–L103 `bufferizationPipelineBase` 与 L105–L136 `bufferizationPipeline`）
-- **建议实现**：
-  - 在 `bufferizationPipelineBase` 中，当 `enableUnifiedCegarBufferize == true` 时，跳过原有的 15 个 Pass（`MergeConsecutiveInsertExtractSlice` / `NormalizeTmpBufferInVf` / `FoldSliceIntoScfFor` / `FoldExtractInsertPair` / `CloneTensorEmpty` / `NormalizeToTensorOp` / 双轮 `TensorCopyInsertion` / `InlineFuncToScope` / `BufferizeModuleOp` / `OutlineScope`），直接添加：
-    `pm.addPass(bishengir::bufferization::createUnifiedCEGARBufferizePass(...))`；
-  - 保留后续的 `canonicalizationHIVMPipeline`、`ConvertToHIVMOpPass`、`DropEquivalentBufferResultsPass`（注意验证与 `PlanMemory`、`Sync` 等下游 Pass 的衔接）。
-- **验收标准**：
-  - 现有 `bishengir/test/Dialect/HIVM/` 中所有 bufferization / pipeline 测试在开关关闭时 100% 不变；
-  - 新增 `bishengir/test/Dialect/HIVM/hivm-unified-cegar-bufferization-pipeline.mlir`，验证从 Tensor HIVM IR 经 `HIVMBufferizationPipeline` + `PlanMemory` 后完整合法且无多余 `hivm.hir.copy`。
+#### ~~[P0-1] 接入 `HIVMBufferizationPipeline` 并跑通全管线测试~~（✅ 已完成）
+- **已落地改动**：
+  - `bishengir/include/bishengir/Tools/bishengir-compile/Options.td`：新增 `EnableUnifiedCEGARBufferize`（自动生成 `HIVMPipelineOptions::enableUnifiedCEGARBufferize` 与 `bishengir-compile --enable-unified-cegar-bufferize`）。
+  - `bishengir/include/bishengir/Dialect/HIVM/Pipelines/HIVMBufferizationPipeline.h` & `.cpp`：`bufferizationPipelineBase(pm, isRegBased, enableUnifiedCEGARBufferize)` 在开关为 `true` 时直接以单个 `createUnifiedCEGARBufferizePass()` 替换原有 15-Pass 链路，默认 `false` 保持原管线 100% 不变。
+  - `bishengir/lib/Dialect/HIVM/Pipelines/HIVMPipelines.cpp`：额外注册独立 `--hivm-bufferization-pipeline`。
+  - `bishengir/include/bishengir/Dialect/HIVM/Pipelines/v2/Passes.h`、`bishengir/lib/Dialect/HIVM/Pipelines/v2/HIVMV2Pipelines.cpp`、`bishengir/lib/Tools/bishengir-compile/regbase/PassPipelineV2.cpp`：同步接入 `hivm-v2-pipeline`。
+  - `bishengir/lib/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.cpp`：修复 `annotation` 元数据读过滤与 `scf.if`/`scope.scope` 前向 SSA 判定。
+  - 新增端到端测试：`bishengir/test/Dialect/HIVM/hivm-unified-cegar-bufferization-pipeline.mlir`（10/10 RUNs PASS）。
+- **端到端验证结果（100% PASS）**：
+  - 全部 10/10 套 HIVM 管线 lit 回归（49 RUNs）通过；
+  - 6/6 真实端到端 HIVM 管线开启 `enable-unified-cegar-bufferize=true` 全部 `rc=0` 通过（含 Ascend 950 `export-device-v2-pipeline`、Ascend 960 `fold-transfer-read-after-write` & `hivm-v2-pipeline-sync`、Ascend 910B `hivm-pipeline`、Ascend 910_9382 Triton MIX `auto-mark-matmul-collapse`、Ascend 950 RegBase `cv-pipeline-registry` `lower-hivm-pipeline`）。
 
 #### [P0-2] 修复 `normailze-toTensorOp.mlir` 第 6 节混合 `memref`/`tensor` Op 边界
 - **目标**：使 `normailze-toTensorOp.mlir` 在 `-unified-cegar-bufferize` 下达到 **12/12 全通过**。

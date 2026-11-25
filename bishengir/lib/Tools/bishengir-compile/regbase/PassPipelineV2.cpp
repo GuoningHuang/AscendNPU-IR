@@ -50,6 +50,8 @@ void setupV2PipelineOptions(const BiShengIRCompileMainConfig &config,
                             hivm::v2::V2PipelineOptions &v2Options) {
   v2Options.target = hacc::stringifyTargetDeviceEnum(config.getTarget()).str();
   v2Options.enablePreload = hivmOptions.enablePreload;
+  v2Options.enableUnifiedCEGARBufferize =
+      hivmOptions.enableUnifiedCEGARBufferize;
   v2Options.enableMultiBuffer = config.getEnableAutoMultiBuffer();
   v2Options.enableAutoBlockifyLoop = hivmOptions.enableTritonKernelCompile &&
                                      hivmOptions.enableAutoBlockifyLoop;

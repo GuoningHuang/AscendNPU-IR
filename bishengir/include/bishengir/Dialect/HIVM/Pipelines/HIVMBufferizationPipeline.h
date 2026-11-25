@@ -29,10 +29,11 @@
 namespace mlir {
 namespace hivm {
 
-/// The core bufferization passes (slice folding, NormalizeToTensorOp, tensor
-/// copy insertion and one-shot-bufferize) shared by every HIVM pipeline.
+/// The core bufferization passes shared by every HIVM pipeline. When enabled,
+/// unified CEGAR bufferization replaces the legacy multi-pass sequence.
 /// `isRegBased` selects the reg-based flavor.
-void bufferizationPipelineBase(OpPassManager &pm, bool isRegBased);
+void bufferizationPipelineBase(OpPassManager &pm, bool isRegBased,
+                               bool enableUnifiedCEGARBufferize = false);
 
 /// The full bufferization pipeline, including the pre-bufferization
 /// optimizations and the post-bufferization cleanups. The reg-based or

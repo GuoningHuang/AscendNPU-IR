@@ -658,9 +658,13 @@ static bool isForwardSSAProducer(Value edgeTo, OpOperand *read,
   for (Operation *parent = readOp->getParentOp(); parent;
        parent = parent->getParentOp())
     common |= llvm::is_contained(writerLoops, parent);
-  if (!common)
-    return dominance.dominates(writer, readOp) ||
-           readVal.getDefiningOp<scf::ForOp>() != nullptr;
+  if (!common) {
+    if (dominance.dominates(writer, readOp))
+      return true;
+    Operation *def = readVal.getDefiningOp();
+    return def && isa<scf::ForOp, scf::IfOp, scope::ScopeOp>(def) &&
+           dominance.dominates(def, readOp);
+  }
   return disjointOuterSliceIterations(readVal, read, writer);
 }
 
@@ -885,6 +889,9 @@ static LogicalResult solveFunction(func::FuncOp func,
     // iterations, slices and disjoint branch guards.
     SmallVector<OpOperand *> reads;
     func.walk([&](Operation *op) {
+      if (op->getDialect() &&
+          op->getDialect()->getNamespace() == "annotation")
+        return;
       // Region forwarding is aliasing, not a memory read. Counting a loop
       // init as a read inside the loop creates a spurious cross-iteration RaW
       // cut even when every inserted row is disjoint.
