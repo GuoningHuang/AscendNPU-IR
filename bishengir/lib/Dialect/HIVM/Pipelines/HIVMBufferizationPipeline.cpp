@@ -36,9 +36,13 @@ namespace mlir {
 namespace hivm {
 
 void bufferizationPipelineBase(OpPassManager &pm, bool isRegBased,
-                               bool enableUnifiedCEGARBufferize) {
+                               bool enableUnifiedCEGARBufferize,
+                               hacc::TargetDevice target) {
   if (enableUnifiedCEGARBufferize) {
-    pm.addPass(bishengir::bufferization::createUnifiedCEGARBufferizePass());
+    bishengir::bufferization::UnifiedCEGARBufferizeOptions options;
+    options.fallbackTarget = hacc::stringifyTargetDeviceEnum(target);
+    pm.addPass(
+        bishengir::bufferization::createUnifiedCEGARBufferizePass(options));
     return;
   }
   if (isRegBased) {
@@ -128,7 +132,8 @@ void bufferizationPipeline(OpPassManager &pm,
     pm.addPass(hfusion::createSimplifyVFArgsPass());
   }
   bufferizationPipelineBase(pm, isRegBased,
-                            hivmPipelineOptions.enableUnifiedCEGARBufferize);
+                            hivmPipelineOptions.enableUnifiedCEGARBufferize,
+                            hivmPipelineOptions.target);
   if (isRegBased && hivmPipelineOptions.enableVfMergeLevel == 2) {
     MergeVecScopeOptions vfMergeOpsOpt;
     vfMergeOpsOpt.mergeLevel = 2;

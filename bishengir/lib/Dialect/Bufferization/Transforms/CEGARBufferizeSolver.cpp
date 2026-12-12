@@ -1,14 +1,15 @@
-//===- CEGARBufferizeSolver.cpp - Monotone copy constraint solver ----------===//
+//===- CEGARBufferizeSolver.cpp - Monotone copy constraint solver -===//
 #include "bishengir/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "bishengir/Dialect/HIVM/IR/HIVMTraits.h"
 #include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "bishengir/Dialect/Utils/Util.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotAnalysis.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -16,8 +17,10 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/CopyOpInterface.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -96,8 +99,8 @@ static bool derivedFrom(Value value, Value arg, const Summaries &summaries,
   if (auto dps = dyn_cast_or_null<DestinationStyleOpInterface>(
           value.getDefiningOp())) {
     auto result = dyn_cast<OpResult>(value);
-    if (result && result.getResultNumber() <
-                      static_cast<unsigned>(dps.getNumDpsInits()))
+    if (result &&
+        result.getResultNumber() < static_cast<unsigned>(dps.getNumDpsInits()))
       return derivedFrom(dps.getDpsInitOperand(result.getResultNumber())->get(),
                          arg, summaries, depth + 1);
   }
@@ -138,8 +141,8 @@ static CalleeSummary summarize(func::FuncOp func, const Summaries &summaries) {
             summary.read[i] = true;
             summary.written[i] = true;
           }
-        } else if (!isa<func::ReturnOp, scf::YieldOp, scf::ForOp,
-                        scf::IfOp, arith::SelectOp>(op)) {
+        } else if (!isa<func::ReturnOp, scf::YieldOp, scf::ForOp, scf::IfOp,
+                        arith::SelectOp>(op)) {
           summary.read[i] = true;
         }
       }
@@ -181,7 +184,8 @@ static bool tensorValue(Value v) { return isa<RankedTensorType>(v.getType()); }
 static void addEdge(SmallVectorImpl<Edge> &edges, Value from, Value to,
                     OpOperand *operand, Operation *owner) {
   if (tensorValue(from) && tensorValue(to))
-    edges.push_back({from, to, operand, {}, {}, weight(from, owner), true, false});
+    edges.push_back(
+        {from, to, operand, {}, {}, weight(from, owner), true, false});
 }
 
 static bool tracesMemrefWrite(mlir::bufferization::ToTensorOp toTensor) {
@@ -192,7 +196,8 @@ static bool tracesMemrefWrite(mlir::bufferization::ToTensorOp toTensor) {
     Value current = worklist.pop_back_val();
     if (!seen.insert(current).second)
       continue;
-    if (auto view = dyn_cast_or_null<ViewLikeOpInterface>(current.getDefiningOp()))
+    if (auto view =
+            dyn_cast_or_null<ViewLikeOpInterface>(current.getDefiningOp()))
       worklist.push_back(view.getViewSource());
     if (auto select = current.getDefiningOp<arith::SelectOp>()) {
       worklist.push_back(select.getTrueValue());
@@ -270,7 +275,8 @@ static bool tracesMemrefWrite(mlir::bufferization::ToTensorOp toTensor) {
 static LogicalResult bridgeToTensor(ModuleOp module, CEGARSolverStats &stats) {
   IRRewriter rewriter(module.getContext());
   SmallVector<mlir::bufferization::ToTensorOp> toTensors;
-  module.walk([&](mlir::bufferization::ToTensorOp op) { toTensors.push_back(op); });
+  module.walk(
+      [&](mlir::bufferization::ToTensorOp op) { toTensors.push_back(op); });
   for (auto op : toTensors) {
     Value ref = op.getMemref();
     if (auto type = dyn_cast<MemRefType>(ref.getType())) {
@@ -278,8 +284,8 @@ static LogicalResult bridgeToTensor(ModuleOp module, CEGARSolverStats &stats) {
         rewriter.setInsertionPoint(op);
         auto plain = MemRefType::get(type.getShape(), type.getElementType(),
                                      type.getLayout());
-        Value cast = rewriter.create<memref::MemorySpaceCastOp>(op.getLoc(),
-                                                                 plain, ref);
+        Value cast =
+            rewriter.create<memref::MemorySpaceCastOp>(op.getLoc(), plain, ref);
         op.getMemrefMutable().assign(cast);
       }
     }
@@ -297,13 +303,29 @@ static LogicalResult bridgeToTensor(ModuleOp module, CEGARSolverStats &stats) {
     if (writableConsumer) {
       rewriter.setInsertionPointAfter(op);
       auto copy = utils::createAllocTensorOp(rewriter, op.getLoc(),
-                                              op.getResult(), /*copy=*/true);
+                                             op.getResult(), /*copy=*/true);
       copy->setAttr("to_be_replaced", rewriter.getUnitAttr());
       rewriter.replaceAllUsesExcept(op.getResult(), copy.getResult(), copy);
       ++stats.copiesInserted;
     }
   }
   return success();
+}
+
+static bool isInCFGCycle(Block *block) {
+  if (block->getParent()->hasOneBlock())
+    return false;
+  SmallVector<Block *> queue(block->getSuccessors());
+  DenseSet<Block *> seen;
+  for (size_t i = 0; i < queue.size(); ++i) {
+    Block *next = queue[i];
+    if (next == block)
+      return true;
+    if (seen.insert(next).second)
+      for (Block *successor : next->getSuccessors())
+        queue.push_back(successor);
+  }
+  return false;
 }
 
 static bool localDestination(Value value) {
@@ -388,12 +410,11 @@ static bool isNoOpInsertSlice(tensor::InsertSliceOp insert,
     if (auto collapse = source.getDefiningOp<tensor::CollapseShapeOp>()) {
       // Only an inverse expand/collapse around an equivalent call preserves
       // the original subview's coordinates and reassociation.
-      Value expanded = uniqueInPlaceCallInput(collapse.getSrc(), summaries,
-                                              copyFree);
+      Value expanded =
+          uniqueInPlaceCallInput(collapse.getSrc(), summaries, copyFree);
       auto expand = expanded ? expanded.getDefiningOp<tensor::ExpandShapeOp>()
                              : tensor::ExpandShapeOp();
-      if (!expand ||
-          collapse.getReassociation() != expand.getReassociation() ||
+      if (!expand || collapse.getReassociation() != expand.getReassociation() ||
           collapse.getResult().getType() != expand.getSrc().getType())
         return false;
       source = expand.getSrc();
@@ -408,10 +429,43 @@ static bool isNoOpInsertSlice(tensor::InsertSliceOp insert,
   return false;
 }
 
+static bool canShortCircuitAt(tensor::EmptyOp empty,
+                              tensor::InsertSliceOp insert,
+                              DominanceInfo &dominance) {
+  if (empty->getParentRegion() != insert->getParentRegion() ||
+      !dominance.dominates(insert.getDest(), empty))
+    return false;
+  auto available = [&](ArrayRef<OpFoldResult> indices) {
+    return llvm::all_of(indices, [&](OpFoldResult index) {
+      auto value = dyn_cast<Value>(index);
+      return !value || dominance.dominates(value, empty);
+    });
+  };
+  return available(insert.getMixedOffsets()) &&
+         available(insert.getMixedSizes()) &&
+         available(insert.getMixedStrides());
+}
+
+static bool isDeclaredInPlaceCustomOutput(Operation *op,
+                                          DestinationStyleOpInterface dps,
+                                          unsigned outputIndex, Value init) {
+  std::optional<int32_t> inputIndex;
+  if (auto custom = dyn_cast<hivm::CustomOp>(op))
+    inputIndex = custom.getInplaceInputIndexForOutput(outputIndex);
+  else if (auto macro = dyn_cast<hivm::CustomMacroOp>(op))
+    inputIndex = macro.getInplaceInputIndexForOutput(outputIndex);
+  if (!inputIndex || *inputIndex < 0)
+    return false;
+  auto inputs = dps.getDpsInputOperands();
+  return static_cast<unsigned>(*inputIndex) < inputs.size() &&
+         inputs[*inputIndex]->get() == init;
+}
+
 static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
                         const CEGARSolverOptions &options,
                         const Summaries &summaries,
                         const CopyFreeCallees &copyFree) {
+  DominanceInfo dominance(func);
   func.walk([&](Operation *op) {
     if (auto dps = dyn_cast<DestinationStyleOpInterface>(op)) {
       for (int64_t i = 0; i < dps.getNumDpsInits(); ++i) {
@@ -425,14 +479,23 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
           if (auto insert = dyn_cast<tensor::InsertSliceOp>(op);
               insert && isNoOpInsertSlice(insert, summaries, copyFree))
             addEdge(edges, init->get(), result, nullptr, op);
-          else if (isa<hivm::CustomOp>(op) &&
-                   llvm::any_of(dps.getDpsInputOperands(),
-                                [&](OpOperand *input) {
-                                  return input->get() == init->get();
-                                }))
+          else if (isDeclaredInPlaceCustomOutput(op, dps, i, init->get()))
             addEdge(edges, init->get(), result, nullptr, op);
           else
             addEdge(edges, init->get(), result, init, op);
+        }
+      }
+    }
+    if (auto branch = dyn_cast<BranchOpInterface>(op)) {
+      for (unsigned s = 0; s < op->getNumSuccessors(); ++s) {
+        Block *successor = op->getSuccessor(s);
+        auto forwarded = branch.getSuccessorOperands(s);
+        for (unsigned a = forwarded.getProducedOperandCount();
+             a < forwarded.size() && a < successor->getNumArguments(); ++a) {
+          Value value = forwarded[a];
+          if (value)
+            addEdge(edges, value, successor->getArgument(a),
+                    &op->getOpOperand(forwarded.getOperandIndex(a)), op);
         }
       }
     }
@@ -448,13 +511,14 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
       auto found = summaries.find(callee);
       if (found != summaries.end()) {
         const CalleeSummary &summary = found->second;
-        for (unsigned a = 0; a < call.getNumOperands() &&
-                             a < summary.written.size(); ++a) {
+        for (unsigned a = 0;
+             a < call.getNumOperands() && a < summary.written.size(); ++a) {
           if (!summary.written[a] || !tensorValue(call.getOperand(a)))
             continue;
           bool hasAliasResult = false;
-          for (unsigned r = 0; r < call.getNumResults() &&
-                               r < summary.resultAliasArgs.size(); ++r) {
+          for (unsigned r = 0;
+               r < call.getNumResults() && r < summary.resultAliasArgs.size();
+               ++r) {
             if (llvm::is_contained(summary.resultAliasArgs[r], a)) {
               addEdge(edges, call.getOperand(a), call.getResult(r),
                       &call->getOpOperand(a), call);
@@ -481,8 +545,8 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
     if (auto scopeOp = dyn_cast<scope::ScopeOp>(op)) {
       auto ret = dyn_cast<scope::ReturnOp>(scopeOp.getBody()->getTerminator());
       if (ret)
-        for (unsigned i = 0; i < scopeOp.getNumResults() &&
-                             i < ret.getNumOperands(); ++i)
+        for (unsigned i = 0;
+             i < scopeOp.getNumResults() && i < ret.getNumOperands(); ++i)
           addEdge(edges, ret.getOperand(i), scopeOp.getResult(i), nullptr, op);
     }
     if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
@@ -505,8 +569,8 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
       for (unsigned i = 0; i < condition.getArgs().size(); ++i)
         addEdge(edges, condition.getArgs()[i], whileOp.getAfterArguments()[i],
                 &condition->getOpOperand(i + 1), condition);
-      for (unsigned i = 0; i < condition.getArgs().size() &&
-                           i < whileOp.getNumResults(); ++i)
+      for (unsigned i = 0;
+           i < condition.getArgs().size() && i < whileOp.getNumResults(); ++i)
         addEdge(edges, condition.getArgs()[i], whileOp.getResult(i), nullptr,
                 op);
       auto yield = whileOp.getYieldOp();
@@ -519,8 +583,15 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
       // would incorrectly alias the two mutually exclusive arms.
       if (tensorValue(select.getResult())) {
         for (Value arm : {select.getTrueValue(), select.getFalseValue()})
-          edges.push_back({arm, select.getResult(), nullptr, {}, {},
-                           weight(arm, op), true, false, true});
+          edges.push_back({arm,
+                           select.getResult(),
+                           nullptr,
+                           {},
+                           {},
+                           weight(arm, op),
+                           true,
+                           false,
+                           true});
       }
     }
     if (!options.enableShortCircuiting)
@@ -537,8 +608,9 @@ static void gatherEdges(func::FuncOp func, SmallVectorImpl<Edge> &edges,
         auto destType = dyn_cast<RankedTensorType>(insert.getDest().getType());
         if (sliceType && destType &&
             sliceType.getElementType() == destType.getElementType() &&
-            sliceType == insert.getSource().getType() &&
-            empty->hasOneUse() && sliceType.hasStaticShape())
+            sliceType == insert.getSource().getType() && empty->hasOneUse() &&
+            sliceType.hasStaticShape() &&
+            canShortCircuitAt(empty, insert, dominance))
           edges.push_back({source, insert.getDest(), nullptr, empty, insert,
                            weight(insert.getDest(), op), true, true});
         break;
@@ -585,8 +657,11 @@ static bool forwardSSAPath(Value from, Value to, ArrayRef<Edge> edges) {
       Operation *op = use.getOwner();
       if (auto loop = dyn_cast<scf::ForOp>(op)) {
         for (unsigned i = 0; i < loop.getInitArgs().size(); ++i)
-          if (&use == &loop.getInitArgsMutable()[i])
+          if (&use == &loop.getInitArgsMutable()[i]) {
             worklist.push_back(loop.getRegionIterArgs()[i]);
+            if (i < loop.getNumResults())
+              worklist.push_back(loop.getResult(i));
+          }
       } else if (auto whileOp = dyn_cast<scf::WhileOp>(op)) {
         for (unsigned i = 0; i < whileOp.getInits().size(); ++i)
           if (&use == &whileOp.getInitsMutable()[i])
@@ -609,7 +684,8 @@ static bool forwardSSAPath(Value from, Value to, ArrayRef<Edge> edges) {
         } else if (auto ifOp = dyn_cast<scf::IfOp>(yield->getParentOp())) {
           if (i < ifOp.getNumResults())
             worklist.push_back(ifOp.getResult(i));
-        } else if (auto whileOp = dyn_cast<scf::WhileOp>(yield->getParentOp())) {
+        } else if (auto whileOp =
+                       dyn_cast<scf::WhileOp>(yield->getParentOp())) {
           // Forward only to the loop exit result, never back across the
           // while backedge into before/after block arguments.
           if (i < whileOp.getNumResults())
@@ -621,6 +697,17 @@ static bool forwardSSAPath(Value from, Value to, ArrayRef<Edge> edges) {
         if (auto scopeOp = dyn_cast<scope::ScopeOp>(op->getParentOp()))
           if (use.getOperandNumber() < scopeOp.getNumResults())
             worklist.push_back(scopeOp.getResult(use.getOperandNumber()));
+      } else if (auto branch = dyn_cast<BranchOpInterface>(op)) {
+        for (unsigned s = 0; s < op->getNumSuccessors(); ++s) {
+          Block *successor = op->getSuccessor(s);
+          if (isInCFGCycle(successor))
+            continue;
+          auto forwarded = branch.getSuccessorOperands(s);
+          for (unsigned a = forwarded.getProducedOperandCount();
+               a < forwarded.size() && a < successor->getNumArguments(); ++a)
+            if (&use == &op->getOpOperand(forwarded.getOperandIndex(a)))
+              worklist.push_back(successor->getArgument(a));
+        }
       } else if (auto insert = dyn_cast<tensor::InsertSliceOp>(op)) {
         if (&use == &insert.getSourceMutable() ||
             &use == &insert.getDestMutable())
@@ -637,15 +724,14 @@ static bool forwardSSAPath(Value from, Value to, ArrayRef<Edge> edges) {
           worklist.push_back(op->getResult(0));
       } else if (auto dps = dyn_cast<DestinationStyleOpInterface>(op)) {
         if (dps.isDpsInit(&use)) {
-          for (unsigned i = 0; i < dps.getNumDpsInits() &&
-                               i < op->getNumResults(); ++i)
+          for (unsigned i = 0;
+               i < dps.getNumDpsInits() && i < op->getNumResults(); ++i)
             if (dps.getDpsInitOperand(i) == &use)
               worklist.push_back(op->getResult(i));
         }
       } else if (isa<func::CallOp>(op)) {
         for (const Edge &edge : edges)
-          if (edge.operand == &use && edge.from == value &&
-              edge.to != value)
+          if (edge.operand == &use && edge.from == value && edge.to != value)
             worklist.push_back(edge.to);
       }
     }
@@ -661,7 +747,8 @@ static bool disjointOuterSliceIterations(Value readVal, OpOperand *read,
       !inner->isAncestor(writer))
     return false;
   unsigned result = cast<OpResult>(readVal).getResultNumber();
-  auto source = inner.getInitArgs()[result].getDefiningOp<tensor::ExtractSliceOp>();
+  auto source =
+      inner.getInitArgs()[result].getDefiningOp<tensor::ExtractSliceOp>();
   if (!source || source.getSource() != insert.getDest() ||
       !llvm::equal(source.getMixedOffsets(), insert.getMixedOffsets()) ||
       !llvm::equal(source.getMixedSizes(), insert.getMixedSizes()) ||
@@ -676,8 +763,8 @@ static bool disjointOuterSliceIterations(Value readVal, OpOperand *read,
     auto iv = dyn_cast<Value>(insert.getMixedOffsets()[d]);
     auto size = getConstantIntValue(insert.getMixedSizes()[d]);
     auto stride = getConstantIntValue(insert.getMixedStrides()[d]);
-    if (iv == outer.getInductionVar() && size && *size == 1 &&
-        stride && *stride == 1)
+    if (iv == outer.getInductionVar() && size && *size == 1 && stride &&
+        *stride == 1)
       return true;
   }
   return false;
@@ -690,8 +777,7 @@ static bool isInPlaceSafeElementwise(Operation *op, OpOperand *read,
     return false;
   auto broadcast = op->getAttrOfType<DenseI64ArrayAttr>("broadcast");
   auto transpose = op->getAttrOfType<DenseI64ArrayAttr>("transpose");
-  return (!broadcast || broadcast.empty()) &&
-         (!transpose || transpose.empty());
+  return (!broadcast || broadcast.empty()) && (!transpose || transpose.empty());
 }
 
 static bool isForwardSSAProducer(Value edgeTo, OpOperand *read,
@@ -701,6 +787,9 @@ static bool isForwardSSAProducer(Value edgeTo, OpOperand *read,
   if (!forwardSSAPath(edgeTo, readVal, edges))
     return false;
   Operation *readOp = read->getOwner();
+  // A CFG cycle may re-execute the writer before the same SSA read.
+  if (isInCFGCycle(writer->getBlock()) || isInCFGCycle(readOp->getBlock()))
+    return false;
   // forwardSSAPath never crosses any loop backedge. Therefore, if `writer`
   // (or an enclosing structured op of `writer` that does not enclose `readOp`)
   // dominates `readOp`, `writer` produces `edgeTo` strictly before `readOp`
@@ -771,7 +860,7 @@ static bool cuttable(const Edge &edge) {
 }
 
 static SmallVector<unsigned> solveCuts(ArrayRef<Edge> edges, ArrayRef<Cut> cuts,
-                                      unsigned exactLimit) {
+                                       unsigned exactLimit) {
   SmallVector<unsigned> selected;
   if (cuts.empty())
     return selected;
@@ -787,8 +876,9 @@ static SmallVector<unsigned> solveCuts(ArrayRef<Edge> edges, ArrayRef<Cut> cuts,
         for (unsigned i = 0; i < cuts.size(); ++i)
           if (!covered[i] && llvm::is_contained(cuts[i], e))
             ++count;
-        double value = static_cast<double>(count) /
-                       static_cast<double>(std::max<int64_t>(1, edges[e].weight));
+        double value =
+            static_cast<double>(count) /
+            static_cast<double>(std::max<int64_t>(1, edges[e].weight));
         if (count && value > score) {
           score = value;
           best = e;
@@ -914,7 +1004,7 @@ static void materializeCut(Edge &edge, IRRewriter &rewriter,
       Value inner = term->getOperand(result.getResultNumber());
       rewriter.setInsertionPoint(term);
       Value copy = utils::createAllocTensorOp(rewriter, term->getLoc(), inner,
-                                               /*copy=*/true);
+                                              /*copy=*/true);
       term->setOperand(result.getResultNumber(), copy);
       ++stats.copiesInserted;
       return;
@@ -941,23 +1031,61 @@ static void materializeCut(Edge &edge, IRRewriter &rewriter,
     }
   }
   rewriter.setInsertionPoint(operand->getOwner());
-  Value copy = utils::createAllocTensorOp(rewriter, operand->getOwner()->getLoc(),
-                                           source, /*copy=*/needCopy);
+  Value copy = utils::createAllocTensorOp(
+      rewriter, operand->getOwner()->getLoc(), source, /*copy=*/needCopy);
   operand->set(copy);
   stats.copiesInserted += needCopy;
 }
 
-static LogicalResult solveFunction(func::FuncOp func,
-                                   const CEGARSolverOptions &options,
-                                   const Summaries &summaries,
-                                   const CopyFreeCallees &copyFree,
-                                   SliceConflictOracle &oracle,
-                                   CEGARSolverStats &stats) {
+// Only one acyclic block gives an unambiguous order for a moved write.
+static bool isDeclaredInPlaceCustomRead(Operation *writer, OpOperand *read,
+                                        OpOperand *write) {
+  auto dps = dyn_cast<DestinationStyleOpInterface>(writer);
+  if (!dps || read->get() != write->get())
+    return false;
+  for (unsigned i = 0; i < static_cast<unsigned>(dps.getNumDpsInits()); ++i)
+    if (dps.getDpsInitOperand(i) == write &&
+        isDeclaredInPlaceCustomOutput(writer, dps, i, write->get()))
+      return true;
+  return false;
+}
+
+static bool strictlyBeforeInAcyclicBlock(Operation *first, Operation *second) {
+  if (first->getBlock() != second->getBlock() ||
+      isInCFGCycle(first->getBlock()))
+    return false;
+  for (Operation *parent = first->getParentOp(); parent;
+       parent = parent->getParentOp())
+    if (isa<scf::ForOp, scf::WhileOp, scf::ParallelOp>(parent))
+      return false;
+  return first->isBeforeInBlock(second);
+}
+
+static LogicalResult
+solveFunction(func::FuncOp func, const CEGARSolverOptions &options,
+              const Summaries &summaries, const CopyFreeCallees &copyFree,
+              SliceConflictOracle &oracle, CEGARSolverStats &stats) {
   SmallVector<Edge> edges;
   gatherEdges(func, edges, options, summaries, copyFree);
   if (edges.empty())
     return success();
   DominanceInfo dominance(func);
+  SmallVector<Value> readOnlyRoots;
+  for (auto [i, arg] : llvm::enumerate(func.getArguments()))
+    if (tensorValue(arg))
+      if (auto writable = func.getArgAttrOfType<BoolAttr>(
+              i, mlir::bufferization::BufferizationDialect::kWritableAttrName))
+        if (!writable.getValue())
+          readOnlyRoots.push_back(arg);
+  func.walk([&](Operation *op) {
+    if (auto toTensor = dyn_cast<mlir::bufferization::ToTensorOp>(op)) {
+      if (!toTensor.getWritable())
+        readOnlyRoots.push_back(toTensor.getResult());
+    } else if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+      if (tensorValue(constant.getResult()))
+        readOnlyRoots.push_back(constant.getResult());
+    }
+  });
   SmallVector<Cut> cuts;
   bool converged = false;
   for (unsigned round = 0; round < options.maxRounds; ++round) {
@@ -968,24 +1096,18 @@ static LogicalResult solveFunction(func::FuncOp func,
     // iterations, slices and disjoint branch guards.
     SmallVector<OpOperand *> reads;
     func.walk([&](Operation *op) {
-      if (op->getDialect() &&
-          op->getDialect()->getNamespace() == "annotation")
+      if (op->getDialect() && op->getDialect()->getNamespace() == "annotation")
         return;
       // Region forwarding is aliasing, not a memory read. Counting a loop
       // init as a read inside the loop creates a spurious cross-iteration RaW
       // cut even when every inserted row is disjoint.
-      if (isa<arith::SelectOp, scf::ForOp, scf::IfOp, scf::WhileOp,
-              scf::ConditionOp, scf::YieldOp, scope::ReturnOp, func::ReturnOp,
+      if (isa<BranchOpInterface, arith::SelectOp, scf::ForOp, scf::IfOp,
+              scf::WhileOp, scf::ConditionOp, scf::YieldOp, scope::ReturnOp,
               tensor::ExtractSliceOp, tensor::ExpandShapeOp,
               tensor::CollapseShapeOp, tensor::CastOp, tensor::BitcastOp>(op))
         return;
       for (OpOperand &operand : op->getOpOperands()) {
         if (!tensorValue(operand.get()))
-          continue;
-        // tensor.empty carries no initialized contents to preserve. A callee
-        // may write into its fresh buffer, but an old-value RaW read cannot
-        // originate from the empty tensor itself.
-        if (operand.get().getDefiningOp<tensor::EmptyOp>())
           continue;
         if (auto dps = dyn_cast<DestinationStyleOpInterface>(op)) {
           if (dps.isDpsInit(&operand))
@@ -1008,15 +1130,30 @@ static LogicalResult solveFunction(func::FuncOp func,
       if (!edge.active || edge.shortCircuit || !edge.operand)
         continue;
       Operation *writer = edge.operand->getOwner();
-      if (isa<scf::YieldOp, scf::ForOp, scf::IfOp, scf::WhileOp>(writer))
+      if (isa<BranchOpInterface, scf::YieldOp, scf::ForOp, scf::IfOp,
+              scf::WhileOp, scf::ConditionOp>(writer))
         continue;
+      for (Value root : readOnlyRoots) {
+        Cut path = shortestPath(root, edge.from, edges);
+        if (root != edge.from && path.empty())
+          continue;
+        path.push_back(w);
+        if (addCut(cuts, path)) {
+          ++stats.rawCutsAdded;
+          changed = true;
+        }
+      }
       for (OpOperand *read : reads) {
+        // An empty tensor has no old contents to preserve for ordinary RaW.
+        if (read->get().getDefiningOp<tensor::EmptyOp>())
+          continue;
         // A call's formal read/write pairs are checked below using the
         // callee's access geometry. The local slice oracle cannot relate two
         // distinct actual operands of the same call and would add a false cut.
         if (read == edge.operand ||
             (read->getOwner() == writer && isa<func::CallOp>(writer)) ||
-            (read->getOwner() == writer && isa<hivm::CustomOp>(writer) &&
+            (read->getOwner() == writer &&
+             isDeclaredInPlaceCustomRead(writer, read, edge.operand) &&
              read->get() == edge.operand->get()) ||
             (read->getOwner() == writer &&
              isInPlaceSafeElementwise(writer, read, edge.operand)) ||
@@ -1036,8 +1173,8 @@ static LogicalResult solveFunction(func::FuncOp func,
         // A DPS write may target a slice while the read uses its enclosing
         // tensor. Let the oracle compose both accesses to their actual root;
         // forcing the slice operand as root loses its row offsets.
-        ConflictResult result = oracle.checkSliceRaWConflict(
-            read, edge.operand, dominance);
+        ConflictResult result =
+            oracle.checkSliceRaWConflict(read, edge.operand, dominance);
         if (result != ConflictResult::NoConflict && addCut(cuts, path)) {
           ++stats.rawCutsAdded;
           changed = true;
@@ -1051,12 +1188,12 @@ static LogicalResult solveFunction(func::FuncOp func,
       if (found == summaries.end())
         return;
       const CalleeSummary &summary = found->second;
-      for (unsigned r = 0; r < call.getNumOperands() &&
-                           r < summary.read.size(); ++r) {
+      for (unsigned r = 0; r < call.getNumOperands() && r < summary.read.size();
+           ++r) {
         if (!summary.read[r] || !tensorValue(call.getOperand(r)))
           continue;
-        for (unsigned w = 0; w < call.getNumOperands() &&
-                             w < summary.written.size(); ++w) {
+        for (unsigned w = 0;
+             w < call.getNumOperands() && w < summary.written.size(); ++w) {
           if (!summary.written[w] || !tensorValue(call.getOperand(w)))
             continue;
           Value read = call.getOperand(r), write = call.getOperand(w);
@@ -1081,8 +1218,7 @@ static LogicalResult solveFunction(func::FuncOp func,
           // The callee oracle assumes the two formal arguments have identical
           // origins and zero relative view offset. Different extract_slice
           // views of one active root must conservatively remain conflicting.
-          if (read.getType() == write.getType() &&
-              identicalView(read, write) &&
+          if (read.getType() == write.getType() && identicalView(read, write) &&
               oracle.checkCalleeArgsRaWConflict(callee, r, w) ==
                   ConflictResult::NoConflict)
             continue;
@@ -1098,6 +1234,81 @@ static LogicalResult solveFunction(func::FuncOp func,
         }
       }
     });
+    for (unsigned i = 0; i < edges.size(); ++i) {
+      const Edge &candidate = edges[i];
+      if (!candidate.active || !candidate.shortCircuit)
+        continue;
+      auto empty = candidate.empty;
+      auto insert = candidate.insert;
+      Value dest = insert.getDest();
+      bool safe = canShortCircuitAt(empty, insert, dominance);
+      bool inPlaceDest = false;
+      for (const Edge &edge : edges)
+        if (edge.operand == &insert.getDestMutable())
+          inPlaceDest |= edge.active;
+      safe &= inPlaceDest;
+      for (Value root : readOnlyRoots)
+        if (root == dest || !shortestPath(root, dest, edges).empty())
+          safe = false;
+      DenseSet<Operation *> chainOps;
+      Value source = insert.getSource();
+      DenseSet<Value> visited;
+      while (source != empty.getResult() && visited.insert(source).second) {
+        auto *producer = source.getDefiningOp();
+        auto dps = dyn_cast_or_null<DestinationStyleOpInterface>(producer);
+        auto result = dyn_cast<OpResult>(source);
+        if (!dps || !result)
+          break;
+        chainOps.insert(producer);
+        OpOperand *init = dps.getTiedOpOperand(result);
+        if (!init)
+          break;
+        source = init->get();
+      }
+      for (OpOperand *read : reads) {
+        if (read == &insert.getSourceMutable() ||
+            (read->get() != dest &&
+             shortestPath(read->get(), dest, edges).empty()))
+          continue;
+        Operation *readOp = read->getOwner();
+        if (isForwardSSAProducer(insert.getResult(), read, insert, dominance,
+                                 edges) ||
+            strictlyBeforeInAcyclicBlock(readOp, empty))
+          continue;
+        safe = false;
+        break;
+      }
+      for (unsigned w = 0; w < edges.size(); ++w) {
+        const Edge &other = edges[w];
+        if (!other.active || w == i)
+          continue;
+        if (other.shortCircuit) {
+          if (w < i &&
+              (other.to == dest ||
+               !shortestPath(other.to, dest, edges).empty()) &&
+              !strictlyBeforeInAcyclicBlock(other.insert, empty) &&
+              !strictlyBeforeInAcyclicBlock(insert, other.empty))
+            safe = false;
+          continue;
+        }
+        if (!other.operand)
+          continue;
+        Operation *writer = other.operand->getOwner();
+        if (writer == insert || chainOps.contains(writer) ||
+            isa<BranchOpInterface, scf::YieldOp, scf::ForOp, scf::IfOp,
+                scf::WhileOp, scf::ConditionOp>(writer) ||
+            (other.from != dest &&
+             shortestPath(other.from, dest, edges).empty()))
+          continue;
+        if (!strictlyBeforeInAcyclicBlock(writer, empty) &&
+            !strictlyBeforeInAcyclicBlock(insert, writer))
+          safe = false;
+      }
+      if (!safe && addCut(cuts, Cut{i})) {
+        ++stats.rawCutsAdded;
+        changed = true;
+      }
+    }
     if (options.ubBudgetBytes > 0) {
       for (unsigned i = 0; i < edges.size(); ++i) {
         const Edge &edge = edges[i];
@@ -1124,7 +1335,8 @@ static LogicalResult solveFunction(func::FuncOp func,
       edges[i].active = !llvm::is_contained(cut, i);
   }
   if (!converged)
-    return func.emitError("CEGAR copy solver did not converge within maxRounds"),
+    return func.emitError(
+               "CEGAR copy solver did not converge within maxRounds"),
            failure();
   IRRewriter rewriter(func.getContext());
   for (Edge &edge : edges) {
@@ -1136,7 +1348,7 @@ static LogicalResult solveFunction(func::FuncOp func,
     auto empty = edge.empty;
     if (!insert || !empty || !empty->hasOneUse())
       continue;
-    if (!dominance.dominates(insert.getDest(), empty))
+    if (!canShortCircuitAt(empty, insert, dominance))
       continue;
     rewriter.setInsertionPoint(empty);
     auto slice = rewriter.create<tensor::ExtractSliceOp>(
@@ -1152,6 +1364,35 @@ static LogicalResult solveFunction(func::FuncOp func,
   return success();
 }
 
+static bool isSafeToEraseDeadTensorWrite(Operation *op) {
+  bool safe = true;
+  op->walk([&](Operation *nested) {
+    if (!safe)
+      return;
+    if (nested != op &&
+        isa<linalg::YieldOp, scf::YieldOp, scf::ConditionOp, scope::ReturnOp>(
+            nested))
+      return;
+    auto effects = dyn_cast<MemoryEffectOpInterface>(nested);
+    if (!effects) {
+      safe = false;
+      return;
+    }
+    SmallVector<SideEffects::EffectInstance<MemoryEffects::Effect>> instances;
+    effects.getEffects(instances);
+    for (const auto &instance : instances) {
+      if (isa<MemoryEffects::Read>(instance.getEffect()))
+        continue;
+      Value affected = instance.getValue();
+      if (!affected || !isa<TensorType>(affected.getType())) {
+        safe = false;
+        return;
+      }
+    }
+  });
+  return safe;
+}
+
 static void eraseDeadTensorWrites(ModuleOp module) {
   bool changed = true;
   while (changed) {
@@ -1159,7 +1400,8 @@ static void eraseDeadTensorWrites(ModuleOp module) {
     SmallVector<Operation *> dead;
     module.walk([&](Operation *op) {
       if (auto write = dyn_cast<vector::TransferWriteOp>(op)) {
-        // A tensor transfer_write with an unused result has no observable write.
+        // A tensor transfer_write with an unused result has no observable
+        // write.
         if (write->getNumResults() == 1 &&
             isa<TensorType>(write->getResult(0).getType()) &&
             write->getResult(0).use_empty())
@@ -1175,12 +1417,15 @@ static void eraseDeadTensorWrites(ModuleOp module) {
       if (!dps || isa<hivm::LoadOp, hivm::StoreOp, hivm::CopyOp>(op) ||
           op->getNumResults() == 0)
         return;
-      if (llvm::all_of(op->getResults(), [](Value result) {
-            return isa<TensorType>(result.getType()) && result.use_empty();
-          }) &&
-          llvm::all_of(dps.getDpsInits(), [](Value init) {
-            return isa<TensorType>(init.getType());
-          }))
+      if (llvm::all_of(op->getResults(),
+                       [](Value result) {
+                         return isa<TensorType>(result.getType()) &&
+                                result.use_empty();
+                       }) &&
+          llvm::all_of(
+              dps.getDpsInits(),
+              [](Value init) { return isa<TensorType>(init.getType()); }) &&
+          isSafeToEraseDeadTensorWrite(op))
         dead.push_back(op);
     });
     for (Operation *op : llvm::reverse(dead)) {
@@ -1194,8 +1439,7 @@ static void normalizeMixedTensorDpsInputs(ModuleOp module) {
   OpBuilder builder(module.getContext());
   module.walk([&](Operation *op) {
     auto dps = dyn_cast<DestinationStyleOpInterface>(op);
-    if (!dps ||
-        !op->getName().getStringRef().starts_with("hivm.hir.v") ||
+    if (!dps || !op->getName().getStringRef().starts_with("hivm.hir.v") ||
         op->getNumResults() == 0 ||
         !llvm::all_of(dps.getDpsInits(), [](Value init) {
           return isa<TensorType>(init.getType());
@@ -1210,8 +1454,8 @@ static void normalizeMixedTensorDpsInputs(ModuleOp module) {
       Value &tensor = memToTensor[mem];
       if (!tensor) {
         builder.setInsertionPoint(op);
-        auto tensorType = RankedTensorType::get(type.getShape(),
-                                                type.getElementType());
+        auto tensorType =
+            RankedTensorType::get(type.getShape(), type.getElementType());
         tensor = builder.create<mlir::bufferization::ToTensorOp>(
             op->getLoc(), tensorType, mem, /*restrict=*/true,
             /*writable=*/false);
@@ -1226,7 +1470,7 @@ CEGARBufferizeSolver::CEGARBufferizeSolver(CEGARSolverOptions opts)
     : options(opts) {}
 
 LogicalResult CEGARBufferizeSolver::run(ModuleOp module,
-                                         CEGARSolverStats *outStats) {
+                                        CEGARSolverStats *outStats) {
   CEGARSolverStats stats;
   eraseDeadTensorWrites(module);
   if (failed(bridgeToTensor(module, stats)))
@@ -1262,7 +1506,8 @@ LogicalResult CEGARBufferizeSolver::run(ModuleOp module,
     if (func.isExternal())
       continue;
     unsigned before = stats.copiesInserted;
-    if (failed(solveFunction(func, options, summaries, copyFree, oracle, stats)))
+    if (failed(
+            solveFunction(func, options, summaries, copyFree, oracle, stats)))
       return failure();
     copyFree[func] = stats.copiesInserted == before;
   }

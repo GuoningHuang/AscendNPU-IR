@@ -14,8 +14,8 @@
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/DestinationStyleOpInterface.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include <optional>
 #include <string>
@@ -84,8 +84,8 @@ static std::optional<Layout> memrefLayout(Type type) {
     return std::nullopt;
   Layout l;
   if (failed(getStridesAndOffset(memref, l.strides, l.offset)))
-    return unknown(RankedTensorType::get(memref.getShape(),
-                                         memref.getElementType()));
+    return unknown(
+        RankedTensorType::get(memref.getShape(), memref.getElementType()));
   if (auto affine = dyn_cast<AffineMapAttr>(memref.getLayout()))
     l.isIdentity = affine.getValue().isIdentity();
   return l;
@@ -99,8 +99,8 @@ static std::optional<Layout> attributeLayout(Attribute attr, Type tensorType) {
   if (!layout)
     return std::nullopt;
   // Normalize affine maps and strided attributes using the same MLIR routine.
-  auto memref = MemRefType::get(tensor.getShape(), tensor.getElementType(),
-                                layout);
+  auto memref =
+      MemRefType::get(tensor.getShape(), tensor.getElementType(), layout);
   return memrefLayout(memref);
 }
 
@@ -147,13 +147,11 @@ static Layout extractSlice(tensor::ExtractSliceOp op,
     auto offset = getConstantIntValue(offsets[i]);
     auto size = getConstantIntValue(sizes[i]);
     auto sliceStride = getConstantIntValue(strides[i]);
-    if (!offset || *offset != 0 || !size ||
-        sourceType.isDynamicDim(i) ||
-        *size != sourceType.getDimSize(i) || !sliceStride ||
-        *sliceStride != 1)
+    if (!offset || *offset != 0 || !size || sourceType.isDynamicDim(i) ||
+        *size != sourceType.getDimSize(i) || !sliceStride || *sliceStride != 1)
       result.isIdentity = false;
-    result.offset = sum(result.offset,
-                        product(source.strides[i], offset.value_or(dyn)));
+    result.offset =
+        sum(result.offset, product(source.strides[i], offset.value_or(dyn)));
     if (!dropped.test(i)) {
       auto stride = getConstantIntValue(strides[i]);
       result.strides.push_back(
@@ -179,8 +177,8 @@ static Layout expand(tensor::ExpandShapeOp op, const LayoutMap &layouts) {
          --pos) {
       unsigned index = group[pos];
       unsigned next = group[pos + 1];
-      result.strides[index] = product(result.strides[next],
-                                      resultType.getDimSize(next));
+      result.strides[index] =
+          product(result.strides[next], resultType.getDimSize(next));
     }
   }
   return result;
@@ -202,8 +200,8 @@ static Layout collapse(tensor::CollapseShapeOp op, const LayoutMap &layouts) {
     // Keep the offset, but use an unknown stride for non-contiguous groups.
     for (unsigned pos = 0; pos + 1 < group.size(); ++pos) {
       unsigned first = group[pos], next = group[pos + 1];
-      int64_t expected = product(source.strides[next],
-                                 sourceType.getDimSize(next));
+      int64_t expected =
+          product(source.strides[next], sourceType.getDimSize(next));
       if (expected == dyn || source.strides[first] != expected)
         stride = dyn;
     }
@@ -223,7 +221,8 @@ static bool transfer(Operation *operation, LayoutMap &layouts,
     assign(op.getResult(), identity(op.getResult().getType()));
   } else if (auto op = dyn_cast<arith::ConstantOp>(operation)) {
     assign(op.getResult(), identity(op.getResult().getType()));
-  } else if (auto op = dyn_cast<mlir::bufferization::AllocTensorOp>(operation)) {
+  } else if (auto op =
+                 dyn_cast<mlir::bufferization::AllocTensorOp>(operation)) {
     assign(op.getResult(), identity(op.getResult().getType()));
   } else if (auto op = dyn_cast<mlir::bufferization::ToTensorOp>(operation)) {
     assign(op.getResult(), memrefLayout(op.getMemref().getType()));
@@ -258,15 +257,18 @@ static bool transfer(Operation *operation, LayoutMap &layouts,
   } else if (auto op = dyn_cast<scf::IfOp>(operation)) {
     if (op.getThenRegion().empty() || op.getElseRegion().empty())
       return changed;
-    auto thenYield = cast<scf::YieldOp>(op.getThenRegion().front().getTerminator());
-    auto elseYield = cast<scf::YieldOp>(op.getElseRegion().front().getTerminator());
+    auto thenYield =
+        cast<scf::YieldOp>(op.getThenRegion().front().getTerminator());
+    auto elseYield =
+        cast<scf::YieldOp>(op.getElseRegion().front().getTerminator());
     for (unsigned i = 0; i < op->getNumResults(); ++i)
       if (isa<RankedTensorType>(op.getResult(i).getType()))
         assign(op.getResult(i),
                join(valueLayout(thenYield.getOperand(i), layouts),
                     valueLayout(elseYield.getOperand(i), layouts)));
   } else if (auto op = dyn_cast<scope::ScopeOp>(operation)) {
-    auto returned = cast<scope::ReturnOp>(op.getRegion().front().getTerminator());
+    auto returned =
+        cast<scope::ReturnOp>(op.getRegion().front().getTerminator());
     for (unsigned i = 0; i < op->getNumResults(); ++i)
       if (isa<RankedTensorType>(op.getResult(i).getType()))
         assign(op.getResult(i), valueLayout(returned.getOperand(i), layouts));
@@ -302,9 +304,12 @@ static LayoutMap analyze(func::FuncOp func,
     Attribute attr = func.getArgAttr(index, kBiShengIRBufferLayoutAttrName);
     if (!attr)
       attr = func.getArgAttr(
-          index, mlir::bufferization::BufferizationDialect::kBufferLayoutAttrName);
-    update(arg, attributeLayout(attr, arg.getType()).value_or(*unknown(arg.getType())), 
-           layouts);
+          index,
+          mlir::bufferization::BufferizationDialect::kBufferLayoutAttrName);
+    update(
+        arg,
+        attributeLayout(attr, arg.getType()).value_or(*unknown(arg.getType())),
+        layouts);
   }
   // Process all blocks, including nested regions and blocks after the entry.
   // Loop yields need a fixed point: the initial loop value cannot characterize
@@ -340,7 +345,8 @@ static LayoutMap analyze(func::FuncOp func,
           changed |= update(argument, *incoming, layouts);
       }
     }
-    func.walk([&](Operation *op) { changed |= transfer(op, layouts, returns); });
+    func.walk(
+        [&](Operation *op) { changed |= transfer(op, layouts, returns); });
     if (!changed)
       break;
   }
@@ -403,16 +409,22 @@ static Attribute toMemRefLayoutAttr(MLIRContext *context,
   bool staticRowMajor = tensorType.hasStaticShape() && spec.offset == 0 &&
                         spec.strides == canonical->strides;
   if (spec.isIdentity || staticRowMajor)
-    return AffineMapAttr::get(AffineMap::getMultiDimIdentityMap(
-        tensorType.getRank(), context));
+    return AffineMapAttr::get(
+        AffineMap::getMultiDimIdentityMap(tensorType.getRank(), context));
   return StridedLayoutAttr::get(context, spec.offset, spec.strides);
 }
 
 static void stamp(func::FuncOp func, const Signature &signature,
                   LayoutInferenceStats &stats) {
+  if (func.isExternal())
+    return;
   for (auto [index, layout] : llvm::enumerate(signature)) {
     Type inputType = func.getFunctionType().getInput(index);
-    if (!layout || !isa<RankedTensorType>(inputType))
+    if (!layout || !isa<RankedTensorType>(inputType) ||
+        func.getArgAttr(index, kBiShengIRBufferLayoutAttrName) ||
+        func.getArgAttr(
+            index,
+            mlir::bufferization::BufferizationDialect::kBufferLayoutAttrName))
       continue;
     Attribute attr = toMemRefLayoutAttr(
         func.getContext(), cast<RankedTensorType>(inputType), *layout);
@@ -440,9 +452,10 @@ struct Cluster {
 
 } // namespace
 
-LogicalResult runInterproceduralLayoutInference(
-    ModuleOp moduleOp, const LayoutInferenceOptions &opts,
-    LayoutInferenceStats *stats) {
+LogicalResult
+runInterproceduralLayoutInference(ModuleOp moduleOp,
+                                  const LayoutInferenceOptions &opts,
+                                  LayoutInferenceStats *stats) {
   LayoutInferenceStats localStats;
   SmallVector<func::FuncOp> functions;
   for (func::FuncOp func : moduleOp.getOps<func::FuncOp>())
@@ -469,13 +482,15 @@ LogicalResult runInterproceduralLayoutInference(
     func.walk([&](func::CallOp call) {
       if (auto callee = SymbolTable::lookupNearestSymbolFrom<func::FuncOp>(
               call, call.getCalleeAttr()))
-        if (auto it = indegree.find(callee.getOperation()); it != indegree.end())
+        if (auto it = indegree.find(callee.getOperation());
+            it != indegree.end())
           if (--it->second == 0)
             queue.push_back(callee);
     });
   }
   if (order.size() != functions.size())
-    return moduleOp.emitError("layout inference requires an acyclic call graph");
+    return moduleOp.emitError(
+        "layout inference requires an acyclic call graph");
 
   DenseMap<Operation *, SmallVector<Site>> sites;
   DenseMap<Operation *, Signature> returnLayouts;
@@ -495,6 +510,9 @@ LogicalResult runInterproceduralLayoutInference(
   };
 
   for (func::FuncOp func : order) {
+    // Declarations have a fixed ABI, including an unstamped default layout.
+    if (func.isExternal())
+      continue;
     auto it = sites.find(func.getOperation());
     if (it == sites.end() || it->second.empty()) {
       // A root function has no inferred caller contract. Its static identity
@@ -505,7 +523,8 @@ LogicalResult runInterproceduralLayoutInference(
         Attribute existing = func.getArgAttr(i, kBiShengIRBufferLayoutAttrName);
         if (!existing)
           existing = func.getArgAttr(
-              i, mlir::bufferization::BufferizationDialect::kBufferLayoutAttrName);
+              i,
+              mlir::bufferization::BufferizationDialect::kBufferLayoutAttrName);
         auto previous = attributeLayout(existing, type);
         root.push_back(previous ? previous : identity(type));
       }

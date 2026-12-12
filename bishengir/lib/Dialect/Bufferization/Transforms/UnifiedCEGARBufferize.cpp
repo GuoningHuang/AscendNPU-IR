@@ -1,7 +1,10 @@
-//===- UnifiedCEGARBufferize.cpp - Unified module bufferization ------------===//
+//===- UnifiedCEGARBufferize.cpp - Unified module bufferization --------===//
 #include "bishengir/Dialect/Bufferization/Transforms/CEGARBufferizeSolver.h"
 #include "bishengir/Dialect/Bufferization/Transforms/InterproceduralLayoutInference.h"
 #include "bishengir/Dialect/Bufferization/Transforms/Passes.h"
+#include "bishengir/Dialect/HACC/Targets/NPUTargetSpecUtils.h"
+#include "bishengir/Dialect/HACC/Utils/Utils.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/Transforms/Bufferize.h"
 #include "mlir/Dialect/Bufferization/Transforms/OneShotModuleBufferize.h"
@@ -125,7 +128,8 @@ static bool sameView(Value lhs, Value rhs) {
     return true;
   auto a = lhs.getDefiningOp<memref::SubViewOp>();
   auto b = rhs.getDefiningOp<memref::SubViewOp>();
-  return a && b && canonicalBuffer(a.getSource()) == canonicalBuffer(b.getSource()) &&
+  return a && b &&
+         canonicalBuffer(a.getSource()) == canonicalBuffer(b.getSource()) &&
          llvm::equal(a.getMixedOffsets(), b.getMixedOffsets()) &&
          llvm::equal(a.getMixedSizes(), b.getMixedSizes()) &&
          llvm::equal(a.getMixedStrides(), b.getMixedStrides());
@@ -161,14 +165,69 @@ static unsigned cleanupCopies(ModuleOp module) {
   return redundant.size();
 }
 
+constexpr int64_t kDefaultUBBudgetBytes = 253952;
+
+static FailureOr<int64_t> resolveUBBudget(ModuleOp module,
+                                          int64_t overrideBytes,
+                                          StringRef fallbackTarget) {
+  if (overrideBytes >= 0)
+    return overrideBytes;
+
+  auto target = hacc::utils::getTargetDevice(module).value_or(
+      hacc::TargetDevice::Unknown);
+  if (target == hacc::TargetDevice::Unknown)
+    target = hacc::symbolizeTargetDeviceEnum(fallbackTarget);
+  auto targetSpec = hacc::lookupTargetSpec(target);
+  int64_t ubBits =
+      targetSpec ? (*targetSpec)->UbSize : kDefaultUBBudgetBytes * 8;
+  int64_t cacheBits = targetSpec ? (*targetSpec)->MinimalDCacheSize : 0;
+
+  // Attached device specifications may customize individual table entries.
+  if (auto spec = hacc::utils::getNPUTargetSpec(module); spec && *spec) {
+    if (auto entry = spec->getSpecForIdentifierEnum(hacc::DeviceSpec::UB_SIZE))
+      ubBits = hacc::utils::getIntegerSpecValue(entry);
+    if (auto entry = spec->getSpecForIdentifierEnum(
+            hacc::DeviceSpec::MINIMAL_D_CACHE_SIZE))
+      cacheBits = hacc::utils::getIntegerSpecValue(entry);
+  }
+
+  // The solver shares one budget across functions. Reserve the cache if any
+  // MIX/SIMT function uses it, including for a standalone device spec.
+  if ((target == hacc::TargetDevice::Unknown ||
+       hacc::utils::isRegBasedArch(target)) &&
+      cacheBits > 0 &&
+      llvm::any_of(module.getOps<func::FuncOp>(), [](func::FuncOp func) {
+        auto mode =
+            func->getAttrOfType<hivm::VFModeAttr>(hivm::VFModeAttr::name);
+        return mode && (mode.getValue() == hivm::VFMode::MIX ||
+                        mode.getValue() == hivm::VFMode::SIMT);
+      })) {
+    if (cacheBits >= ubBits)
+      return module.emitError(
+                 "data cache reservation exhausts the unified buffer"),
+             failure();
+    ubBits -= cacheBits;
+  }
+  if (ubBits < 8)
+    return module.emitError("unified buffer capacity is less than one byte"),
+           failure();
+  return ubBits / 8;
+}
+
 struct UnifiedCEGARBufferizePass
     : impl::UnifiedCEGARBufferizeBase<UnifiedCEGARBufferizePass> {
+  using UnifiedCEGARBufferizeBase::UnifiedCEGARBufferizeBase;
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    auto budget =
+        resolveUBBudget(module, ubBudgetBytes, fallbackTarget.getValue());
+    if (failed(budget))
+      return signalPassFailure();
     CEGARSolverOptions solverOptions;
     solverOptions.enforcePlanMemoryReuse = enforcePlanMemoryReuse;
     solverOptions.enableShortCircuiting = enableShortCircuiting;
-    solverOptions.ubBudgetBytes = ubBudgetBytes;
+    solverOptions.ubBudgetBytes = *budget;
     solverOptions.maxRounds = cegarMaxRounds;
     solverOptions.exactEdgeLimit = cegarExactEdgeLimit;
     CEGARSolverStats solverStats;
@@ -180,7 +239,7 @@ struct UnifiedCEGARBufferizePass
       LayoutInferenceOptions layoutOptions;
       layoutOptions.maxClonesPerFunc = maxClonesPerFunc;
       if (failed(runInterproceduralLayoutInference(module, layoutOptions,
-                                                    &layoutStats)))
+                                                   &layoutStats)))
         return signalPassFailure();
     }
 
@@ -204,28 +263,34 @@ struct UnifiedCEGARBufferizePass
           cast<TensorType>(value.getType()), memorySpace);
     };
     mlir::bufferization::BufferizationStatistics bufferStats;
-    if (failed(mlir::bufferization::bufferizeModuleOp(module, opt,
-                                                      &bufferStats)))
+    if (failed(
+            mlir::bufferization::bufferizeModuleOp(module, opt, &bufferStats)))
       return signalPassFailure();
     if (failed(mlir::bufferization::dropEquivalentBufferResults(module)))
       return signalPassFailure();
     unsigned selfCopies = cleanupCopies(module);
     if (printStats)
       llvm::errs() << "unified-cegar-bufferize: components="
-                   << solverStats.componentsSolved << " rounds="
-                   << solverStats.totalCegarRounds << " raw-cuts="
-                   << solverStats.rawCutsAdded << " capacity-cuts="
-                   << solverStats.capacityCutsAdded << " copies="
-                   << solverStats.copiesInserted << " short-circuits="
-                   << solverStats.shortCircuitsApplied << " clones="
-                   << layoutStats.funcsCloned << " allocs="
-                   << bufferStats.numBufferAlloc << " self-copies-removed="
-                   << selfCopies << '\n';
+                   << solverStats.componentsSolved
+                   << " rounds=" << solverStats.totalCegarRounds
+                   << " raw-cuts=" << solverStats.rawCutsAdded
+                   << " capacity-cuts=" << solverStats.capacityCutsAdded
+                   << " copies=" << solverStats.copiesInserted
+                   << " short-circuits=" << solverStats.shortCircuitsApplied
+                   << " clones=" << layoutStats.funcsCloned
+                   << " allocs=" << bufferStats.numBufferAlloc
+                   << " self-copies-removed=" << selfCopies
+                   << " ub-budget=" << *budget << '\n';
   }
 };
 } // namespace
 
 std::unique_ptr<mlir::Pass> createUnifiedCEGARBufferizePass() {
   return std::make_unique<UnifiedCEGARBufferizePass>();
+}
+
+std::unique_ptr<mlir::Pass>
+createUnifiedCEGARBufferizePass(const UnifiedCEGARBufferizeOptions &options) {
+  return std::make_unique<UnifiedCEGARBufferizePass>(options);
 }
 } // namespace bishengir::bufferization

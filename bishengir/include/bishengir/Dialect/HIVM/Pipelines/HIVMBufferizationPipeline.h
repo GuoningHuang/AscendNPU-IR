@@ -32,8 +32,10 @@ namespace hivm {
 /// The core bufferization passes shared by every HIVM pipeline. When enabled,
 /// unified CEGAR bufferization replaces the legacy multi-pass sequence.
 /// `isRegBased` selects the reg-based flavor.
-void bufferizationPipelineBase(OpPassManager &pm, bool isRegBased,
-                               bool enableUnifiedCEGARBufferize = false);
+void bufferizationPipelineBase(
+    OpPassManager &pm, bool isRegBased,
+    bool enableUnifiedCEGARBufferize = false,
+    hacc::TargetDevice target = hacc::TargetDevice::Unknown);
 
 /// The full bufferization pipeline, including the pre-bufferization
 /// optimizations and the post-bufferization cleanups. The reg-based or

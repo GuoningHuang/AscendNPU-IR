@@ -503,3 +503,179 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">} {
     return %r : tensor<2x4x16x16xf32>
   }
 }
+
+// -----
+
+// Block 17: returning both SSA versions must preserve the old contents.
+// CHECK-LABEL: func.func @return_old_and_updated(
+// CHECK-SAME: %[[ORIGINAL:.*]]: memref<4xf32>, %[[VAL:.*]]: f32) -> memref<4xf32>
+// CHECK: %[[COPY:.*]] = memref.alloc() {{.*}} : memref<4xf32>
+// CHECK: memref.copy %[[ORIGINAL]], %[[COPY]] : memref<4xf32> to memref<4xf32>
+// CHECK: memref.store %[[VAL]], %[[COPY]]
+// CHECK: return %[[COPY]] : memref<4xf32>
+func.func @return_old_and_updated(%t: tensor<4xf32>, %value: f32) -> (tensor<4xf32>, tensor<4xf32>) {
+  %c0 = arith.constant 0 : index
+  %updated = tensor.insert %value into %t[%c0] : tensor<4xf32>
+  return %t, %updated : tensor<4xf32>, tensor<4xf32>
+}
+
+// -----
+
+// Block 18: a non-writable bridge is copied only when a write uses it.
+// CHECK-LABEL: func.func @write_readonly_to_tensor(
+// CHECK-SAME: %[[READONLY:.*]]: memref<4xf32>
+// CHECK: %[[COPY:.*]] = memref.alloc() {{.*}} : memref<4xf32>
+// CHECK: memref.copy %[[READONLY]], %[[COPY]] : memref<4xf32> to memref<4xf32>
+// CHECK: memref.store %{{.*}}, %[[COPY]]
+// CHECK: return
+func.func @write_readonly_to_tensor(%m: memref<4xf32>, %value: f32) -> tensor<4xf32> {
+  %c0 = arith.constant 0 : index
+  %t = bufferization.to_tensor %m restrict : memref<4xf32>
+  %updated = tensor.insert %value into %t[%c0] : tensor<4xf32>
+  return %updated : tensor<4xf32>
+}
+
+// CHECK-LABEL: func.func @read_readonly_to_tensor(
+// CHECK-NOT: memref.copy
+// CHECK: memref.load
+// CHECK-NOT: memref.copy
+// CHECK: return
+func.func @read_readonly_to_tensor(%m: memref<4xf32>) -> f32 {
+  %c0 = arith.constant 0 : index
+  %t = bufferization.to_tensor %m restrict : memref<4xf32>
+  %value = tensor.extract %t[%c0] : tensor<4xf32>
+  return %value : f32
+}
+
+// A result-less call must also isolate its mutated read-only actual argument.
+// CHECK-LABEL: func.func @call_mutating_readonly_tensor(
+// CHECK: memref.copy
+// CHECK: call @consume_written
+func.func @call_mutating_readonly_tensor(%m: memref<4xf32>, %out: memref<4xf32>, %value: f32) {
+  %t = bufferization.to_tensor %m restrict : memref<4xf32>
+  func.call @consume_written(%t, %out, %value) : (tensor<4xf32>, memref<4xf32>, f32) -> ()
+  return
+}
+
+func.func @consume_written(%arg: tensor<4xf32>, %out: memref<4xf32>, %value: f32) {
+  %c0 = arith.constant 0 : index
+  %updated = tensor.insert %value into %arg[%c0] : tensor<4xf32>
+  hivm.hir.store ins(%updated : tensor<4xf32>) outs(%out : memref<4xf32>)
+  return
+}
+
+// -----
+
+// Block 19: an index defined after empty cannot be used by a hoisted slice.
+// CHECK-LABEL: func.func @short_circuit_late_dynamic_offset(
+// CHECK: arith.addi
+// CHECK: memref.subview
+// CHECK: return
+func.func @short_circuit_late_dynamic_offset(%src: tensor<4xf32>, %base: index) -> tensor<16xf32> {
+  %dest = tensor.empty() : tensor<16xf32>
+  %tmp = tensor.empty() : tensor<4xf32>
+  %c0 = arith.constant 0 : index
+  %offset = arith.addi %base, %c0 : index
+  %computed = hivm.hir.copy ins(%src : tensor<4xf32>) outs(%tmp : tensor<4xf32>) -> tensor<4xf32>
+  %out = tensor.insert_slice %computed into %dest[%offset] [4] [1] : tensor<4xf32> into tensor<16xf32>
+  return %out : tensor<16xf32>
+}
+
+// -----
+
+// Block 20: the producer and an intervening operation read the old dest.
+// DEFAULT-LABEL: func.func @short_circuit_stencil_reads_dest(
+// DEFAULT: linalg.generic
+// DEFAULT: memref.copy
+// DEFAULT-LABEL: func.func @short_circuit_intervening_read_dest(
+// DEFAULT: memref.load
+// DEFAULT: memref.copy
+func.func @short_circuit_stencil_reads_dest() -> tensor<16xf32> {
+  %dest = tensor.empty() : tensor<16xf32>
+  %tmp = tensor.empty() : tensor<4xf32>
+  %read = tensor.extract_slice %dest[0] [4] [1] : tensor<16xf32> to tensor<4xf32>
+  %computed = linalg.generic {
+      indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
+      iterator_types = ["parallel"]}
+      ins(%read : tensor<4xf32>) outs(%tmp : tensor<4xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<4xf32>
+  %out = tensor.insert_slice %computed into %dest[0] [4] [1] : tensor<4xf32> into tensor<16xf32>
+  return %out : tensor<16xf32>
+}
+
+func.func @short_circuit_intervening_read_dest(%src: tensor<4xf32>) -> (tensor<16xf32>, f32) {
+  %dest = tensor.empty() : tensor<16xf32>
+  %tmp = tensor.empty() : tensor<4xf32>
+  %c0 = arith.constant 0 : index
+  %old = tensor.extract %dest[%c0] : tensor<16xf32>
+  %computed = hivm.hir.copy ins(%src : tensor<4xf32>) outs(%tmp : tensor<4xf32>) -> tensor<4xf32>
+  %out = tensor.insert_slice %computed into %dest[0] [4] [1] : tensor<4xf32> into tensor<16xf32>
+  return %out, %old : tensor<16xf32>, f32
+}
+
+// -----
+
+// Block 21: dead tensor results do not license dropping captured stores.
+// CHECK-LABEL: func.func @keep_effectful_dead_generic(
+// CHECK: memref.store
+// CHECK: return
+func.func @keep_effectful_dead_generic(%arg: tensor<4xf32>, %side: memref<4xf32>) {
+  %tmp = tensor.empty() : tensor<4xf32>
+  %c0 = arith.constant 0 : index
+  %dead = linalg.generic {
+      indexing_maps = [affine_map<(d0) -> (d0)>, affine_map<(d0) -> (d0)>],
+      iterator_types = ["parallel"]}
+      ins(%arg : tensor<4xf32>) outs(%tmp : tensor<4xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    memref.store %in, %side[%c0] : memref<4xf32>
+    linalg.yield %in : f32
+  } -> tensor<4xf32>
+  return
+}
+
+// -----
+
+// Block 22: the next CFG iteration reads the block argument before writing.
+// CHECK-LABEL: func.func @cfg_backedge_loop_conflict(
+// CHECK: memref.copy
+// CHECK: cf.cond_br
+func.func @cfg_backedge_loop_conflict(%init: tensor<4xf32>, %value: f32, %again: i1) -> (tensor<4xf32>, f32) {
+  %c0 = arith.constant 0 : index
+  cf.br ^loop(%init : tensor<4xf32>)
+^loop(%current: tensor<4xf32>):
+  %old = tensor.extract %current[%c0] : tensor<4xf32>
+  %next = tensor.insert %value into %current[%c0] : tensor<4xf32>
+  cf.cond_br %again, ^loop(%next : tensor<4xf32>), ^exit(%next, %old : tensor<4xf32>, f32)
+^exit(%result: tensor<4xf32>, %oldValue: f32):
+  return %result, %oldValue : tensor<4xf32>, f32
+}
+
+// -----
+
+// Block 23: preserve both dynamic and static external layout contracts.
+// CHECK: #[[$DYN_MAP:[a-zA-Z0-9_]+]] = affine_map<(d0)[s0] -> (d0 * s0)>
+// CHECK: #[[$STATIC_MAP:[a-zA-Z0-9_]+]] = affine_map<(d0) -> (d0 * 2)>
+// CHECK-LABEL: func.func private @ext_dyn_strided(
+// CHECK-SAME: memref<4xf32, #[[$DYN_MAP]]> {bufferization.buffer_layout = #[[$DYN_MAP]]}
+// CHECK-LABEL: func.func @call_ext_dyn_strided(
+// CHECK: memref.cast
+// CHECK: call @ext_dyn_strided
+// CHECK-LABEL: func.func private @ext_strided(
+// CHECK-SAME: memref<4xf32, #[[$STATIC_MAP]]> {bufferization.buffer_layout = #[[$STATIC_MAP]]}
+// CHECK-LABEL: func.func @call_ext_strided(
+// CHECK: memref.subview
+// CHECK: call @ext_strided
+func.func private @ext_dyn_strided(%arg: tensor<4xf32> {bufferization.buffer_layout = affine_map<(d0)[s0] -> (d0 * s0)>})
+func.func @call_ext_dyn_strided(%arg: tensor<4xf32>) {
+  func.call @ext_dyn_strided(%arg) : (tensor<4xf32>) -> ()
+  return
+}
+
+func.func private @ext_strided(%arg: tensor<4xf32> {bufferization.buffer_layout = affine_map<(d0) -> (d0 * 2)>})
+func.func @call_ext_strided(%buf: tensor<8xf32>) {
+  %slice = tensor.extract_slice %buf[0] [4] [2] : tensor<8xf32> to tensor<4xf32>
+  func.call @ext_strided(%slice) : (tensor<4xf32>) -> ()
+  return
+}

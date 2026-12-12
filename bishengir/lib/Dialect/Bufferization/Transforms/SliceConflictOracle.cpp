@@ -6,9 +6,10 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
-#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -188,12 +189,61 @@ static SmallVector<scf::ForOp> enclosingLoops(Operation *op) {
   std::reverse(loops.begin(), loops.end());
   return loops;
 }
+// A block can execute again through an unstructured CFG backedge.
+static bool isInCFGCycle(Block *block) {
+  if (block->getParent()->hasOneBlock())
+    return false;
+  SmallVector<Block *> queue(block->getSuccessors());
+  llvm::SmallPtrSet<Block *, 16> seen;
+  for (size_t i = 0; i < queue.size(); ++i) {
+    Block *next = queue[i];
+    if (next == block)
+      return true;
+    if (seen.insert(next).second)
+      for (Block *successor : next->getSuccessors())
+        queue.push_back(successor);
+  }
+  return false;
+}
+
+static bool canReachViaCFG(Operation *from, Operation *to) {
+  for (Region *region = from->getParentRegion(); region;
+       region = region->getParentOp()->getParentRegion()) {
+    if (region->hasOneBlock())
+      continue;
+    Operation *fromAnchor = from, *toAnchor = to;
+    while (fromAnchor && fromAnchor->getParentRegion() != region)
+      fromAnchor = fromAnchor->getParentOp();
+    while (toAnchor && toAnchor->getParentRegion() != region)
+      toAnchor = toAnchor->getParentOp();
+    if (!fromAnchor || !toAnchor)
+      continue;
+    Block *target = toAnchor->getBlock();
+    SmallVector<Block *> queue(fromAnchor->getBlock()->getSuccessors());
+    llvm::SmallPtrSet<Block *, 16> seen;
+    for (size_t i = 0; i < queue.size(); ++i) {
+      Block *next = queue[i];
+      if (next == target)
+        return true;
+      if (seen.insert(next).second)
+        for (Block *successor : next->getSuccessors())
+          queue.push_back(successor);
+    }
+    return false;
+  }
+  return false;
+}
+
 // A repetitive region with an unknown iteration domain invalidates temporal
 // reasoning even when a known scf.for is also present.
 static bool hasUnsupportedRepeat(Operation *op) {
-  for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
-    if (isa<scf::WhileOp, scf::ParallelOp, affine::AffineForOp>(p))
+  for (Operation *p = op; p; p = p->getParentOp()) {
+    if (isa<scf::WhileOp, scf::ParallelOp, affine::AffineForOp>(p) ||
+        (p->getBlock() && isInCFGCycle(p->getBlock())))
       return true;
+    if (isa<func::FuncOp>(p))
+      break;
+  }
   return false;
 }
 static bool before(Operation *a, Operation *b, DominanceInfo &dom) {
@@ -255,8 +305,7 @@ static bool applyPoint(Slice &s, ValueRange indices,
 
 // A slice is represented in its root tensor's coordinate system. Rank
 // reduction, reshaping and unsupported forwarding yield an unknown result.
-static std::optional<Slice> compose(OpOperand *use,
-                                    ArrayRef<scf::ForOp> loops,
+static std::optional<Slice> compose(OpOperand *use, ArrayRef<scf::ForOp> loops,
                                     Value expectedRoot, bool isWrite) {
   if (!use)
     return std::nullopt;
@@ -289,8 +338,7 @@ static std::optional<Slice> compose(OpOperand *use,
     if (value == insert.getDest() && isWrite &&
         !applyPoint(s, insert.getIndices(), loops))
       return std::nullopt;
-  } else if (!isa<func::CallOp,
-                  scf::YieldOp>(owner)) {
+  } else if (!isa<func::CallOp, scf::YieldOp>(owner)) {
     // Other reads/writes (e.g. vector transfer) require a separate access
     // footprint; their whole operand is a conservative superset only when
     // establishing disjointness, never when establishing a conflict.
@@ -301,7 +349,8 @@ static std::optional<Slice> compose(OpOperand *use,
     if (!seen.insert(value.getAsOpaquePointer()).second)
       return std::nullopt;
     if (auto blockArg = dyn_cast<BlockArgument>(value)) {
-      if (auto loop = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp())) {
+      if (auto loop =
+              dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp())) {
         if (blockArg.getArgNumber() == 0)
           return std::nullopt;
         unsigned i = blockArg.getArgNumber() - 1;
@@ -319,8 +368,8 @@ static std::optional<Slice> compose(OpOperand *use,
       // that value through its destination chain to the iter_arg/init view.
       auto result = dyn_cast<OpResult>(value);
       auto yield = dyn_cast<scf::YieldOp>(loop.getBody()->getTerminator());
-      if (!result || !yield || result.getResultNumber() >=
-                                    yield.getNumOperands())
+      if (!result || !yield ||
+          result.getResultNumber() >= yield.getNumOperands())
         return std::nullopt;
       value = yield.getOperand(result.getResultNumber());
       continue;
@@ -330,7 +379,8 @@ static std::optional<Slice> compose(OpOperand *use,
       auto srcType = dyn_cast<RankedTensorType>(slice.getSource().getType());
       if (!resultType || !srcType ||
           s.offset.size() != static_cast<unsigned>(resultType.getRank()) ||
-          slice.getMixedOffsets().size() != static_cast<unsigned>(srcType.getRank()))
+          slice.getMixedOffsets().size() !=
+              static_cast<unsigned>(srcType.getRank()))
         return std::nullopt;
       // Reintroduce unit dimensions dropped by a rank-reducing slice.
       if (resultType.getRank() != srcType.getRank()) {
@@ -505,8 +555,7 @@ static bool outerIterationsDisjoint(const Slice &read, const Slice &write,
         if (other != k && read.offset[dim].coeff[other])
           dedicated = false;
       int64_t delta;
-      if (!dedicated ||
-          !mulChecked(read.offset[dim].coeff[k], *step, delta) ||
+      if (!dedicated || !mulChecked(read.offset[dim].coeff[k], *step, delta) ||
           delta == std::numeric_limits<int64_t>::min())
         continue;
       uint64_t distance = static_cast<uint64_t>(delta < 0 ? -delta : delta);
@@ -546,8 +595,8 @@ static bool feasible(const Slice &read, const Slice &write,
   const unsigned d = loops.size(), rank = read.size.size();
   const unsigned symbols = 2 * d;
   const unsigned vars = 2 * d + rank + symbols + 2 * d + 2 * rank;
-  IntegerPolyhedron rel(PresburgerSpace::getSetSpace(2 * d + rank, symbols,
-                                                     2 * d + 2 * rank));
+  IntegerPolyhedron rel(
+      PresburgerSpace::getSetSpace(2 * d + rank, symbols, 2 * d + 2 * rank));
   auto row = [&] { return SmallVector<int64_t>(vars + 1, 0); };
   for (unsigned k = 0; k < d; ++k) {
     auto lb = constant(scf::ForOp(loops[k]).getLowerBound());
@@ -557,16 +606,27 @@ static bool feasible(const Slice &read, const Slice &write,
       return true; // Caller must have validated before invoking.
     for (unsigned side = 0; side < 2; ++side) {
       unsigned iv = side * d + k;
-      auto lower = row(); lower[iv] = 1;
-      if (lb) lower.back() = -*lb;
-      else lower[2 * d + rank + 2 * k] = -1;
-      auto upper = row(); upper[iv] = -1;
-      if (ub) upper.back() = *ub - 1;
-      else { upper[2 * d + rank + 2 * k + 1] = 1; upper.back() = -1; }
-      auto congruence = row(); congruence[iv] = 1;
+      auto lower = row();
+      lower[iv] = 1;
+      if (lb)
+        lower.back() = -*lb;
+      else
+        lower[2 * d + rank + 2 * k] = -1;
+      auto upper = row();
+      upper[iv] = -1;
+      if (ub)
+        upper.back() = *ub - 1;
+      else {
+        upper[2 * d + rank + 2 * k + 1] = 1;
+        upper.back() = -1;
+      }
+      auto congruence = row();
+      congruence[iv] = 1;
       congruence[2 * d + rank + symbols + side * d + k] = -*step;
-      if (lb) congruence.back() = -*lb;
-      else congruence[2 * d + rank + 2 * k] = -1;
+      if (lb)
+        congruence.back() = -*lb;
+      else
+        congruence[2 * d + rank + 2 * k] = -1;
       rel.addInequality(lower);
       rel.addInequality(upper);
       rel.addEquality(congruence);
@@ -576,13 +636,19 @@ static bool feasible(const Slice &read, const Slice &write,
     for (unsigned side = 0; side < 2; ++side) {
       const Slice &s = side ? write : read;
       unsigned t = 2 * d + rank + symbols + 2 * d + side * rank + dim;
-      auto at = row(); at[2 * d + dim] = 1; at[t] = -s.stride[dim];
+      auto at = row();
+      at[2 * d + dim] = 1;
+      at[t] = -s.stride[dim];
       for (unsigned k = 0; k < d; ++k)
         at[side * d + k] = -s.offset[dim].coeff[k];
       at.back() = -s.offset[dim].constant;
       rel.addEquality(at);
-      auto lo = row(); lo[t] = 1; rel.addInequality(lo);
-      auto hi = row(); hi[t] = -1; hi.back() = s.size[dim] - 1;
+      auto lo = row();
+      lo[t] = 1;
+      rel.addInequality(lo);
+      auto hi = row();
+      hi[t] = -1;
+      hi.back() = s.size[dim] - 1;
       rel.addInequality(hi);
     }
   }
@@ -590,10 +656,14 @@ static bool feasible(const Slice &read, const Slice &write,
     if (!sameIteration && static_cast<int>(k) > earlierDepth)
       break;
     auto order = row();
-    order[k] = 1; order[d + k] = -1;
+    order[k] = 1;
+    order[d + k] = -1;
     if (sameIteration || static_cast<int>(k) < earlierDepth)
       rel.addEquality(order);
-    else { order.back() = -1; rel.addInequality(order); }
+    else {
+      order.back() = -1;
+      rel.addInequality(order);
+    }
   }
   return !rel.isEmptyByGCDTest() && !rel.isEmpty();
 }
@@ -604,7 +674,7 @@ SliceConflictOracle::SliceConflictOracle(SliceConflictOracleOptions opts)
     : options(opts) {}
 
 bool SliceConflictOracle::areMutuallyExclusive(Operation *a,
-                                                Operation *b) const {
+                                               Operation *b) const {
   if (!a || !b)
     return false;
   for (Operation *pa = a; pa; pa = pa->getParentOp()) {
@@ -614,15 +684,22 @@ bool SliceConflictOracle::areMutuallyExclusive(Operation *a,
     // The two branches can execute in distinct iterations with different
     // predicates; exclusion of one execution does not prove RaW exclusion.
     bool repeated = false;
-    for (Operation *p = ifOp->getParentOp(); p; p = p->getParentOp())
-      repeated |= isa<scf::ForOp, scf::WhileOp, scf::ParallelOp,
-                      affine::AffineForOp>(p);
+    for (Operation *p = ifOp; p; p = p->getParentOp()) {
+      repeated |=
+          isa<scf::ForOp, scf::WhileOp, scf::ParallelOp, affine::AffineForOp>(
+              p) ||
+          (p->getBlock() && isInCFGCycle(p->getBlock()));
+      if (isa<func::FuncOp>(p))
+        break;
+    }
     if (repeated)
       continue;
     auto branch = [&](Operation *child) -> int {
       for (Operation *p = child; p && p != ifOp; p = p->getParentOp()) {
-        if (p->getParentRegion() == &ifOp.getThenRegion()) return 1;
-        if (p->getParentRegion() == &ifOp.getElseRegion()) return 2;
+        if (p->getParentRegion() == &ifOp.getThenRegion())
+          return 1;
+        if (p->getParentRegion() == &ifOp.getElseRegion())
+          return 2;
       }
       return 0;
     };
@@ -633,10 +710,14 @@ bool SliceConflictOracle::areMutuallyExclusive(Operation *a,
   return false;
 }
 
-ConflictResult SliceConflictOracle::checkSliceRaWConflict(
-    OpOperand *uRead, OpOperand *uWrite, DominanceInfo &domInfo,
-    Value sharedRoot) {
-  auto fallback = [&]() { ++stats.fallbacks; return ConflictResult::UnknownFallback; };
+ConflictResult
+SliceConflictOracle::checkSliceRaWConflict(OpOperand *uRead, OpOperand *uWrite,
+                                           DominanceInfo &domInfo,
+                                           Value sharedRoot) {
+  auto fallback = [&]() {
+    ++stats.fallbacks;
+    return ConflictResult::UnknownFallback;
+  };
   if (!uRead || !uWrite)
     return fallback();
   // The destination operand of insert_slice or scalar insert reads the
@@ -647,8 +728,8 @@ ConflictResult SliceConflictOracle::checkSliceRaWConflict(
     auto loops = enclosingLoops(uWrite->getOwner());
     if (!hasUnsupportedRepeat(uWrite->getOwner())) {
       auto written = compose(uWrite, loops, sharedRoot, /*isWrite=*/true);
-      if (written && llvm::all_of(written->size,
-                                  [](int64_t n) { return n >= 0; }) &&
+      if (written &&
+          llvm::all_of(written->size, [](int64_t n) { return n >= 0; }) &&
           (loops.empty() || independentIterations(*written, loops))) {
         ++stats.tier1Resolved;
         return ConflictResult::NoConflict;
@@ -675,7 +756,7 @@ ConflictResult SliceConflictOracle::checkSliceRaWConflict(
     if (hasUnsupportedRepeat(readOp) || hasUnsupportedRepeat(writeOp))
       return fallback();
     if (readsLoops.empty() && writesLoops.empty() &&
-        before(readOp, writeOp, domInfo)) {
+        before(readOp, writeOp, domInfo) && !canReachViaCFG(writeOp, readOp)) {
       ++stats.tier0Resolved;
       return ConflictResult::NoConflict;
     }
@@ -693,24 +774,20 @@ ConflictResult SliceConflictOracle::checkSliceRaWConflict(
         if (uRead->getOperandNumber() == 0)
           if (auto producer = uRead->get().getDefiningOp<scf::ForOp>())
             consumesWrittenLoopResult = producer->isProperAncestor(writeOp) &&
-                                         before(writeOp, readOp, domInfo);
-      if (!before(readOp, writeOp, domInfo) &&
-          !consumesWrittenLoopResult)
+                                        before(writeOp, readOp, domInfo);
+      if (!before(readOp, writeOp, domInfo) && !consumesWrittenLoopResult)
         return fallback();
-      ArrayRef<scf::ForOp> allLoops =
-          readsLoops.size() >= writesLoops.size()
-              ? ArrayRef<scf::ForOp>(readsLoops)
-              : ArrayRef<scf::ForOp>(writesLoops);
+      ArrayRef<scf::ForOp> allLoops = readsLoops.size() >= writesLoops.size()
+                                          ? ArrayRef<scf::ForOp>(readsLoops)
+                                          : ArrayRef<scf::ForOp>(writesLoops);
       auto nestedRead = compose(uRead, allLoops, sharedRoot,
                                 /*isWrite=*/false);
       auto outerWrite = compose(uWrite, allLoops, sharedRoot,
                                 /*isWrite=*/true);
-      if (!nestedRead || !outerWrite ||
-          nestedRead->root != outerWrite->root ||
+      if (!nestedRead || !outerWrite || nestedRead->root != outerWrite->root ||
           llvm::any_of(nestedRead->size, [](int64_t n) { return n < 0; }) ||
           llvm::any_of(outerWrite->size, [](int64_t n) { return n < 0; }) ||
-          !outerIterationsDisjoint(*nestedRead, *outerWrite, allLoops,
-                                   common))
+          !outerIterationsDisjoint(*nestedRead, *outerWrite, allLoops, common))
         return fallback();
       ++stats.tier1Resolved;
       return ConflictResult::NoConflict;
@@ -759,8 +836,7 @@ ConflictResult SliceConflictOracle::checkSliceRaWConflict(
     // For unequal scalar point indices, also reject overlap with a write in
     // a later iteration. The loop-carried tensor can be reused through its
     // yielded value, so this potential dependence remains conservative.
-    if (isa<tensor::ExtractOp>(readOp) &&
-        isa<tensor::InsertOp>(writeOp) &&
+    if (isa<tensor::ExtractOp>(readOp) && isa<tensor::InsertOp>(writeOp) &&
         !sameAccess(*read, *write))
       for (unsigned k = 0; k < readsLoops.size(); ++k)
         if (feasible(*write, *read, readsLoops, k, false)) {
@@ -784,7 +860,8 @@ ConflictResult SliceConflictOracle::checkSliceRaWConflict(
 
 ConflictResult SliceConflictOracle::checkCalleeArgsRaWConflict(
     func::FuncOp callee, unsigned readArgIdx, unsigned writeArgIdx) {
-  if (!callee || callee.isExternal() || readArgIdx >= callee.getNumArguments() ||
+  if (!callee || callee.isExternal() ||
+      readArgIdx >= callee.getNumArguments() ||
       writeArgIdx >= callee.getNumArguments()) {
     ++stats.fallbacks;
     return ConflictResult::UnknownFallback;
@@ -826,7 +903,8 @@ ConflictResult SliceConflictOracle::checkCalleeArgsRaWConflict(
           if (use.getOperandNumber() == 0)
             found.reads.push_back(&use); // Full source tensor is read.
           else if (use.getOperandNumber() == 1) {
-            found.reads.push_back(&use); // Destination may be read outside slice.
+            found.reads.push_back(
+                &use); // Destination may be read outside slice.
             found.writes.push_back(&use);
             worklist.push_back(insert.getResult());
           } else
@@ -902,7 +980,8 @@ ConflictResult SliceConflictOracle::checkCalleeArgsRaWConflict(
       if (loops != writeLoops) {
         unsigned common = std::min(loops.size(), writeLoops.size());
         if (std::equal(loops.begin(), loops.begin() + common,
-                       writeLoops.begin()) && before(readOp, writeOp, dom)) {
+                       writeLoops.begin()) &&
+            before(readOp, writeOp, dom)) {
           ArrayRef<scf::ForOp> allLoops =
               loops.size() >= writeLoops.size()
                   ? ArrayRef<scf::ForOp>(loops)
@@ -923,7 +1002,8 @@ ConflictResult SliceConflictOracle::checkCalleeArgsRaWConflict(
         unknown = true;
         continue;
       }
-      if (loops.empty() && before(readOp, writeOp, dom))
+      if (loops.empty() && before(readOp, writeOp, dom) &&
+          !canReachViaCFG(writeOp, readOp))
         continue;
       // Solver contract: these two formal tensors refer to the same exact
       // zero-origin tensor at the caller. Compare their local coordinates.
@@ -965,8 +1045,7 @@ ConflictResult SliceConflictOracle::checkCalleeArgsRaWConflict(
       bool overlap = false;
       for (unsigned k = 0; k < loops.size(); ++k) {
         overlap |= feasible(*read, *write, loops, k, false);
-        if (isa<tensor::ExtractOp>(readOp) &&
-            isa<tensor::InsertOp>(writeOp) &&
+        if (isa<tensor::ExtractOp>(readOp) && isa<tensor::InsertOp>(writeOp) &&
             !sameAccess(*read, *write))
           overlap |= feasible(*write, *read, loops, k, false);
       }

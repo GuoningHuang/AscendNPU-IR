@@ -121,7 +121,8 @@ void buildV2BufferizationPhase(OpPassManager &pm,
 
   // The v2 pipeline only supports reg-based targets.
   bufferizationPipelineBase(pm, /*isRegBased=*/true,
-                            options.enableUnifiedCEGARBufferize);
+                            options.enableUnifiedCEGARBufferize,
+                            hacc::symbolizeTargetDeviceEnum(options.target));
   pm.addPass(createTensorViewToHIVMConversionPass());
   canonicalizationHIVMPipeline(pm);
   pm.addPass(createConvertToHIVMOpPass());

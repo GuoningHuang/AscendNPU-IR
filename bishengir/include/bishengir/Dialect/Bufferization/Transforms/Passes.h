@@ -48,8 +48,11 @@ std::unique_ptr<mlir::Pass> createBufferizeModuleOpPass();
 std::unique_ptr<mlir::Pass> createBufferizeModuleOpPass(
     const mlir::bufferization::OneShotBufferizationOptions &options);
 
-/// Create the unified CEGAR copy solver, layout inference and bufferization pass.
+/// Create the unified CEGAR copy solver, layout inference and bufferization
+/// pass.
 std::unique_ptr<mlir::Pass> createUnifiedCEGARBufferizePass();
+std::unique_ptr<mlir::Pass>
+createUnifiedCEGARBufferizePass(const UnifiedCEGARBufferizeOptions &options);
 
 #define GEN_PASS_REGISTRATION
 #include "bishengir/Dialect/Bufferization/Transforms/Passes.h.inc"

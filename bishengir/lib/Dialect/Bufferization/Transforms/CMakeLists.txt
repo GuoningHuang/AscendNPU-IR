@@ -14,9 +14,11 @@ add_bishengir_dialect_library(BiShengIRBufferizationTransforms
 
   DEPENDS
   BiShengIRBufferizationTransformsIncGen
+  BiShengIRNPUTargetSpecIncGen
 
   LINK_LIBS PUBLIC
   BiShengIRDialectUtils
+  BiShengIRHACCUtils
   BiShengIRHIVMDialect
   BiShengIRMemRefExtDialect
   BiShengIRScopeDialect
